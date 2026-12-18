@@ -24,4 +24,4 @@ See TASK_QUEUE.md for work order and KNOWN_ISSUES.md for concrete risks. Major g
 
 ## Current environment
 
-The mounted .git directory contains no repository metadata. Git status/history for this checkout cannot be verified. Git-backed tests create disposable real repositories. Outbound package registry access and listening sockets are restricted. A local test-only selector polling workaround permits in-process ASGI, async worker and TUI tests here. The user requested quota-free verification. Keep live inference disabled.
+An initialized main branch is now visible. Its index is read-only in the managed session. Local development commits use .hybriddev/history.git. Git-backed tests create disposable real repositories. Outbound package registry access and listening sockets are restricted. A local test-only selector polling workaround permits in-process ASGI, async worker and TUI tests here. The user requested quota-free verification. Keep live inference disabled.

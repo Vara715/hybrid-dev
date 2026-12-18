@@ -37,3 +37,7 @@ Codex documents non-interactive execution, streaming events and resuming by sess
 Google documents headless execution and terminal result statuses. Check the final status before treating a turn as complete. [Google headless mode](https://antigravity.google/docs/cli/headless/)
 
 The Antigravity terminal sandbox depends on OS support. On an unsupported host the flag can have no effect. Quota reports depend on authentication mode and service availability. [Google terminal sandbox](https://antigravity.google/docs/sandbox/) · [Google quota reporting](https://antigravity.google/docs/cli/commands/usage/)
+
+### Local discovery on December 18
+
+`codex --version` printed `codex-cli 0.174.0`. Its exec help lists `-s, --sandbox <SANDBOX_MODE>`, `-m, --model <MODEL>` and `--json`. `agy --version` printed `1.5.32`. Its help describes `--sandbox` as “Run in a sandbox with terminal restrictions enabled” and `--print` as “Run a single prompt non-interactively and print the response”. These are capability probes. No account execution or model availability was tested.

@@ -24,7 +24,7 @@ hybrid web                          # starts the daemon, opens the web dashboard
 ```
 Run `hybrid daemon` (or `hybrid web`) once so queued runs are processed; the TUI/CLI/web all read the same database.
 
-## Deferred installations
+## Deferred dependencies
 
 ### Frontend development and Vitest
 

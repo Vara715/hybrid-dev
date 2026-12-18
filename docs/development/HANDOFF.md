@@ -11,3 +11,5 @@ The GitHub repository is Vara715/hybrid-dev. The mounted Git index is read-only 
 Schema v8 stores the source branch, target branch and verified SHA on each new merge approval. Applying or reconciling a decision reads that immutable binding. Legacy unbound decisions require manual inspection. Focused migration/merge/crash checks passed 11 tests, including simulated death immediately before and after the Git merge.
 
 Project/file workflow execution now records the approved argv, digest and run ID in the same transaction that creates the DAG. The existing CLI trust gate and REST global verifier allowlist remain in force. The workflow/planner test module passed 21 tests.
+
+The two-process ownership regression starts a separate Python scheduler, observes its durable RUNNING attempt, ticks a competing scheduler, kills the owner and observes one INTERRUPTED attempt without replay. The focused test passed. Remaining P0 work includes executing dependent work privately before target integration, and racing multiple parallel dependency merges. Current dependency tests cover waiting for operator-approved integration.

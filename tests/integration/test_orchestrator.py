@@ -377,3 +377,34 @@ async def test_ambiguous_merge_after_crash_requires_a_new_decision(store, projec
     pending = store.q("SELECT * FROM approvals WHERE status='PENDING'")
     assert len(pending) == 1 and "Interrupted" in pending[0]["description"]
     assert not (project / "new.txt").exists()
+
+
+async def test_stale_merge_decision_rejects_changed_task_result(store, project):
+    cfg, orch = make(store)
+    await go(store, cfg, orch, project, plan(("a", "[mock:write:new.txt=yes]")))
+    approval = store.one("SELECT * FROM approvals WHERE action='merge'")
+    task = store.task(approval["task_id"])
+    assert approval["checkpoint"] != task["base_commit"]
+    store.decide_approval(approval["id"], True)
+    store.set_fields(task["id"], result=json.dumps({"commit": task["base_commit"]}))
+    await orch.tick()
+    assert not (project / "new.txt").exists()
+    assert store.one("SELECT 1 FROM events WHERE kind='git.merge_conflict'")
+
+
+async def test_crash_after_merge_reconciles_without_replaying(store, project):
+    from tests.conftest import sh
+
+    cfg, orch = make(store)
+    await go(store, cfg, orch, project, plan(("a", "[mock:write:new.txt=yes]")))
+    approval = store.one("SELECT * FROM approvals WHERE action='merge'")
+    store.decide_approval(approval["id"], True)
+    with store.tx() as c:
+        c.execute("UPDATE approvals SET applied=-1 WHERE id=?", (approval["id"],))
+    sh(project, "git", "merge", "--ff-only", approval["checkpoint"])
+    _, restarted = make(store)
+    await restarted.start()
+    await restarted.run_until_idle()
+    assert (project / "new.txt").read_text() == "yes"
+    assert [row["applied"] for row in store.q("SELECT applied FROM approvals")] == [1]
+    assert not store.q("SELECT 1 FROM events WHERE kind='git.merge'")

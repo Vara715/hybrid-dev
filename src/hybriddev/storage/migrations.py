@@ -41,6 +41,9 @@ MIGRATIONS: list[tuple[int, str]] = [
              PRIMARY KEY(task_id, revision, command));"""),
     (7, """CREATE TABLE IF NOT EXISTS memory_context(entry_id TEXT PRIMARY KEY REFERENCES memory_entries(id) ON DELETE CASCADE,
              revision TEXT, include_in_context INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);"""),
+    (8, """ALTER TABLE approvals ADD COLUMN source_branch TEXT;
+           ALTER TABLE approvals ADD COLUMN target_branch TEXT;
+           ALTER TABLE approvals ADD COLUMN checkpoint TEXT;"""),
 ]
 LATEST = MIGRATIONS[-1][0]
 

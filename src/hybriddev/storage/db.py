@@ -214,11 +214,15 @@ class Store:
             c.execute("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)", (time.time(), actor, action, detail))
 
     # ---- approvals ----
-    def create_approval(self, run_id: str, task_id: str | None, action: str, risk: str, description: str) -> str:
+    def create_approval(self, run_id: str, task_id: str | None, action: str, risk: str, description: str,
+                        *, merge_binding: tuple[str, str, str] | None = None) -> str:
         aid = new_id("a_")
         with self.tx() as c:
             c.execute("INSERT INTO approvals(id,run_id,task_id,action,risk,description,created_at) VALUES(?,?,?,?,?,?,?)",
                       (aid, run_id, task_id, action, risk, description, time.time()))
+            if merge_binding is not None:
+                c.execute("UPDATE approvals SET source_branch=?,target_branch=?,checkpoint=? WHERE id=?",
+                          (*merge_binding, aid))
         self.emit("approval.required", run_id, task_id, {"approval": aid, "action": action, "risk": risk})
         from hybriddev.notifications.engine import record
         record(self, "approval_required", f"Approval required: {action}", description or "", key=f"approval:{aid}")

@@ -543,7 +543,8 @@ class Orchestrator:
             if row["branch"] and result.get("commit"):
                 target = self.store.meta_get(f"target/{tid}")
                 self.store.create_approval(task["run_id"], tid, "merge", "medium",
-                                           f"Merge verified {row['branch']} into {target} at checkpoint {result['commit']}")
+                                           f"Merge verified {row['branch']} into {target} at checkpoint {result['commit']}",
+                                           merge_binding=(row["branch"], target, result["commit"]))
 
     async def _fail(self, tid, t, spec, pname, why, kind, attempt_id, started) -> None:
         """Failure-specific recovery: bounded retries with focused context, one escalation, then FAILED."""
@@ -582,8 +583,7 @@ class Orchestrator:
             action = approval["action"]
             needs_decision = task["state"] == S.WAITING_APPROVAL.value
             if action == "merge" and approval["status"] == "APPROVED":
-                commit = json.loads(task["result"] or "{}").get("commit")
-                target = self.store.meta_get(f"target/{task['id']}")
+                commit, target = approval["checkpoint"], approval["target_branch"]
                 root = self._project_root(task["project_id"])
                 needs_decision = True
                 if commit and target:
@@ -592,9 +592,16 @@ class Orchestrator:
             with self.store.tx() as c:
                 c.execute("UPDATE approvals SET applied=1 WHERE id=?", (approval["id"],))
                 other = self.store.one("SELECT id FROM approvals WHERE task_id=? AND applied=0", (task["id"],))
+                binding = None
+                if action == "merge":
+                    binding = (approval["source_branch"], approval["target_branch"], approval["checkpoint"])
+                    if not all(binding):
+                        needs_decision = False
+                        self.store.audit("scheduler", "merge.manual_inspection", approval["id"])
                 if needs_decision and not other:
                     self.store.create_approval(task["run_id"], task["id"], action, approval["risk"],
-                                               "Interrupted approval. Inspect the workspace before deciding again. " + approval["description"])
+                                               "Interrupted approval. Inspect the workspace before deciding again. " + approval["description"],
+                                               merge_binding=binding)
                 self.store.emit("approval.reconciled", task["run_id"], task["id"],
                                 {"approval": approval["id"], "needs_inspection": needs_decision})
 
@@ -614,11 +621,12 @@ class Orchestrator:
                 t = self.store.task(tid)
                 if ok:
                     root = self._project_root(t["project_id"])
-                    commit = json.loads(t["result"] or "{}").get("commit")
-                    target = self.store.meta_get(f"target/{tid}")
+                    commit, target = a["checkpoint"], a["target_branch"]
                     rc, current, _ = await wsm.git(root, "symbolic-ref", "--short", "HEAD")
                     if not target or rc or current.strip() != target:
                         merged, msg = False, "target branch changed or was not recorded; inspect checkpoint manually"
+                    elif t["state"] != S.SUCCEEDED.value or t["branch"] != a["source_branch"] or commit != json.loads(t["result"] or "{}").get("commit"):
+                        merged, msg = False, "task no longer matches the approved checkpoint"
                     elif not commit:
                         merged, msg = False, "verified checkpoint missing"
                     else:

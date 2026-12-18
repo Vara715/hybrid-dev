@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError, Ev, wsUrl } from "./api";
+import { api, ApiError, Ev, getToken, wsUrl } from "./api";
 
 export interface Fetched<T> { data: T | null; error: string | null; loading: boolean; reload: () => void; unauthorized: boolean }
 
@@ -41,9 +41,13 @@ export function useEvents(max = 400): { events: Ev[]; conn: Conn } {
     let closed = false;
     const open = () => {
       ws = new WebSocket(wsUrl(last.current));
-      ws.onopen = () => setConn("live");
+      ws.onopen = () => ws?.send(getToken());
       ws.onmessage = (m) => {
-        const e = JSON.parse(m.data as string) as Ev;
+        const e = JSON.parse(m.data as string) as Ev | { authenticated: boolean };
+        if ("authenticated" in e) {
+          if (e.authenticated) setConn("live");
+          return;
+        }
         if (e.seq <= last.current) return;
         last.current = e.seq;
         setEvents((prev) => [...prev.slice(-(max - 1)), e]);

@@ -60,7 +60,7 @@ Use an SSH account you control on the machine that runs HybridDev. The account n
 
 If the local port is occupied, change the first `8765` in the forwarding argument and use that port in the browser URL. If the dashboard fails to load, try `http://127.0.0.1:8765/api/v1/health` on the project host to check the daemon independently of the tunnel. A successful health response confirms reachability. A 401 from an authenticated endpoint means the credential needs checking.
 
-The SSH arrangement keeps both listeners on loopback. The dashboard stores its bearer token in browser local storage and sends it in the live-event WebSocket URL. Treat application and request logs that capture these URLs as credentials. The WebSocket handler expects a loopback browser origin. The application supplies a single operator credential and relies on the tunnel for encrypted remote transport.
+The SSH arrangement keeps both listeners on loopback. The dashboard stores its bearer token in browser local storage and sends it in the first WebSocket frame. Clients wait for the authentication acknowledgement before consuming replayed events. The WebSocket handler expects a loopback browser origin. The application supplies a single operator credential and relies on the tunnel for encrypted remote transport.
 
 ## Project verification and local budgets
 

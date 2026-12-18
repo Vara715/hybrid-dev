@@ -50,15 +50,16 @@ def test_rest_requires_bearer_scheme(store):
 def test_websocket_restricts_browser_origins(store):
     cfg, orch = make(store)
     client = TestClient(create_app(store, cfg, orch, run_scheduler=False))
-    url = f"/api/v1/ws?token={load_token()}"
+    url = "/api/v1/ws"
     for origin in ["https://localhost.example", "http://127.0.0.10", "http://localhost@remote",
                    "http://localhost:65536", "null", "http://localhost/path"]:
         with pytest.raises(WebSocketDisconnect) as err, client.websocket_connect(url, headers={"Origin": origin}):
             pass
         assert err.value.code == 4403
     for origin in ["http://127.0.0.1:8765", "https://localhost", "http://[::1]:8765"]:
-        with client.websocket_connect(url, headers={"Origin": origin}):
-            pass
+        with client.websocket_connect(url, headers={"Origin": origin}) as ws:
+            ws.send_text(load_token())
+            assert ws.receive_json() == {"authenticated": True}
 
 
 def test_remote_verifiers_must_match_host_profile(store, project):

@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 from typer.testing import CliRunner
 
 from hybriddev.api.app import create_app, load_token
@@ -27,9 +28,17 @@ def test_api_requires_auth_and_replays_events(store, project):
     ev = c.get("/api/v1/events?after=0", headers=h).json()
     assert ev and ev[0]["seq"] < ev[-1]["seq"] + 1
     assert c.get(f"/api/v1/events?after={ev[-1]['seq']}", headers=h).json() == []  # reconnect: nothing missed
-    with pytest.raises(Exception), c.websocket_connect("/api/v1/ws?token=bad"):
+    with pytest.raises(WebSocketDisconnect) as rejected, c.websocket_connect(f"/api/v1/ws?token={load_token()}"):
         pass
-    with c.websocket_connect(f"/api/v1/ws?token={load_token()}&after=0") as ws:
+    assert rejected.value.code == 4401
+    with c.websocket_connect("/api/v1/ws") as ws:
+        ws.send_text("incorrect")
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == 4401
+    with c.websocket_connect("/api/v1/ws?after=0") as ws:
+        ws.send_text(load_token())
+        assert ws.receive_json() == {"authenticated": True}
         assert ws.receive_json()["seq"] == ev[0]["seq"]
 
 

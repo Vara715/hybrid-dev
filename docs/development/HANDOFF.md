@@ -25,3 +25,5 @@ New runs persist execution settings atomically with submission. REST reads proje
 Run-level pause and unpause now persist in SQLite and are available from CLI and REST. Assignment rechecks run and task state under the claim transaction. The focused integration test passed across pause, DAG extension, a fresh scheduler, another run and authenticated unpause.
 
 Acceptance scenarios A and I now exercise the CLI end to end. Both passed in tests/integration/test_project_acceptance.py with the mock provider and real temporary Git repositories.
+
+Experimental Linux verifier isolation is configurable. Required isolation fails closed for unsupported platforms, missing tools, denied namespace setup and in-process plugin verifiers. The verifier isolation test file passed 2 tests and skipped the real workspace-write probe after Bubblewrap reported a sandbox NETLINK_ROUTE denial. Run that test on a namespace-enabled Linux machine before claiming host isolation acceptance.

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from hybriddev.core.proc import run_capture
 from hybriddev.security.policy import redact
+from hybriddev.verification.isolation import isolated_command
 
 
 @dataclass
@@ -18,11 +19,20 @@ class VerifyResult:
     output: str
 
 
-async def run_verification(cmds: list[list[str]], cwd: Path, timeout: float) -> list[VerifyResult]:
+async def run_verification(cmds: list[list[str]], cwd: Path, timeout: float, isolation: str = "host") -> list[VerifyResult]:
     from hybriddev.plugins.loader import VERIFIERS
     results = []
     for argv in cmds:
         t0 = time.time()
+        command = argv
+        if isolation == "bubblewrap":
+            try:
+                command = isolated_command(argv, cwd)
+            except (OSError, ValueError) as exc:
+                results.append(VerifyResult(argv, "unavailable", 127, 0.0, str(exc)))
+                continue
+        elif isolation != "host":
+            raise ValueError(f"unknown verifier isolation {isolation!r}")
         if argv[0].startswith("plugin:"):  # verification tool supplied by a trusted plugin
             fn = VERIFIERS.get(argv[0][7:])
             if fn is None:
@@ -34,13 +44,13 @@ async def run_verification(cmds: list[list[str]], cwd: Path, timeout: float) -> 
                 ok, msg = False, f"verifier raised {e!r}"
             results.append(VerifyResult(argv, "passed" if ok else "failed", 0 if ok else 1, time.time() - t0, redact(msg)[-4000:]))
             continue
-        rc, out, err = await run_capture(argv, cwd=cwd, timeout=timeout)
+        rc, out, err = await run_capture(command, cwd=cwd, timeout=timeout)
         status = "passed" if rc == 0 else "unavailable" if rc == 127 else "timeout" if rc == -1 else "failed"
         results.append(VerifyResult(argv, status, rc, time.time() - t0, redact((out + err)[-4000:])))
     return results
 
 
-async def establish_baseline(store, task_id: str, commands: list[list[str]], ws, timeout: float) -> None:
+async def establish_baseline(store, task_id: str, commands: list[list[str]], ws, timeout: float, isolation: str = "host") -> None:
     """Run approved checks against the recorded Git base in a disposable detached worktree."""
     import json
     import tempfile
@@ -60,7 +70,7 @@ async def establish_baseline(store, task_id: str, commands: list[list[str]], ws,
         if rc:
             raise RuntimeError(f"baseline checkout failed: {redact(err)[-400:]}")
         try:
-            results = await run_verification(needed, checkout, timeout)
+            results = await run_verification(needed, checkout, timeout, isolation)
             with store.tx() as c:
                 for result in results:
                     c.execute("INSERT OR REPLACE INTO verification_baselines VALUES(?,?,?,?,?,?,?,?)",

@@ -74,3 +74,7 @@ HYBRIDDEV_HOME="$install_root/data" "$install_root/bin/hybrid" doctor --json
 ```
 
 The managed test environment used a writable copy of the package cache and periodic asyncio selector polling. System package installation and live provider execution were outside this check.
+
+### Optional Linux verifier isolation
+
+The experimental `verification.isolation: bubblewrap` setting requires a system-provided bwrap and a kernel/runtime permitting its namespace setup. The managed development host already has Bubblewrap 0.13.1 but denies its loopback setup. Installing another package would not fix that permission error. The default verifier does not require Bubblewrap.

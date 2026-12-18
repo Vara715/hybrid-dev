@@ -64,6 +64,7 @@ class Review(Strict):
 
 
 class Verification(Strict):
+    isolation: Literal["host", "bubblewrap"] = "host"
     baseline: bool = False
     profiles: dict[str, list[list[str]]] = {}
     default_profile: str | None = None
@@ -164,6 +165,8 @@ def _project_layer(project_root: Path, global_cfg: dict) -> dict:
         if key in local and local[key] != global_cfg[key]:
             raise ConfigError(f"configure {key} in the global config: {global_config_path()}")
     verification = local.get("verification")
+    if isinstance(verification, dict) and global_cfg["verification"]["isolation"] == "bubblewrap" and verification.get("isolation", "bubblewrap") != "bubblewrap":
+        raise ConfigError("the project cannot disable host-required verifier isolation")
     if isinstance(verification, dict) and "profiles" in verification:
         raise ConfigError(f"define verification commands in {global_config_path()}")
     providers = local.get("providers", {})

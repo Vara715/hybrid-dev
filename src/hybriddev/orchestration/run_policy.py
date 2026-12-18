@@ -10,7 +10,7 @@ from hybriddev.storage.db import Store
 def save_settings(store: Store, run_id: str, cfg: Config) -> None:
     settings = cfg.model_dump(include={"execution", "review", "optimization", "routing"})
     profile = cfg.verification.default_profile
-    settings["verification"] = {"baseline": cfg.verification.baseline, "default_profile": profile,
+    settings["verification"] = {"baseline": cfg.verification.baseline, "isolation": cfg.verification.isolation, "default_profile": profile,
                                 "profiles": {profile: cfg.verification.profiles[profile]} if profile else {}}
     store.meta_set(f"settings/{run_id}", json.dumps(settings))
 
@@ -21,6 +21,8 @@ def effective_config(store: Store, run_id: str, spec: dict, host: Config) -> Con
     cfg.optimization.learning_enabled &= host.optimization.learning_enabled
     for name in ("max_parallel_tasks", "max_active_projects", "task_timeout_seconds", "verify_timeout_seconds"):
         setattr(cfg.execution, name, min(getattr(cfg.execution, name), getattr(host.execution, name)))
+    if host.verification.isolation == "bubblewrap":
+        cfg.verification.isolation = "bubblewrap"
     cfg.providers = {}
     submitted = spec.get("provider_policy")
     for name, current in host.providers.items():

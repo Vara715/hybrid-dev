@@ -336,7 +336,7 @@ class Orchestrator:
             ctx = build_context(self.store, t["project_id"], spec, prior=prior,
                                 run_id=t["run_id"], retrieve_files=not direct, revision=ws.base_commit)
             if cfg.verification.baseline:
-                await establish_baseline(self.store, tid, spec["verify"], ws, cfg.execution.verify_timeout_seconds)
+                await establish_baseline(self.store, tid, spec["verify"], ws, cfg.execution.verify_timeout_seconds, cfg.verification.isolation)
             before = None if ws.mode == "worktree" else wsm.snapshot(ws.path)
             instr = spec["description"] + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
             req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
@@ -445,7 +445,7 @@ class Orchestrator:
         run_id = t["run_id"]
         self.store.transition(tid, S.VERIFYING, "provider finished; verifying (exit status alone is not success)")
         cfg = effective_config(self.store, run_id, spec, self.cfg)
-        results = await run_verification(spec["verify"], ws.path, cfg.execution.verify_timeout_seconds)
+        results = await run_verification(spec["verify"], ws.path, cfg.execution.verify_timeout_seconds, cfg.verification.isolation)
         checked_at = time.time()
         if ws.mode == "worktree":
             expected_head = self.store.meta_get(f"checkpoint/{tid}") or ws.base_commit

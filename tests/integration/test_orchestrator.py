@@ -34,10 +34,19 @@ async def test_dependencies_respected_and_changes_verified(store, project):
     p = plan(("a", "[mock:write:a.txt=A]", {"write_scope": ["a.txt"]}),
              ("b", "[mock:write:b.txt=B]", {"write_scope": ["b.txt"], "dependencies": ["a"], "verify": [PYEXISTS("a.txt"), PYEXISTS("b.txt")]}))
     await go(store, cfg, orch, project, p)
-    assert states(store) == {"a": "SUCCEEDED", "b": "BLOCKED"}
+    assert states(store) == {"a": "SUCCEEDED", "b": "SUCCEEDED"}
+    assert not (project / "a.txt").exists()
+    assert not (project / "b.txt").exists()
+    child = store.one("SELECT a.* FROM approvals a JOIN tasks t ON a.task_id=t.id WHERE t.key='b'")
+    store.decide_approval(child["id"], True)
+    await orch.run_until_idle()
+    assert not (project / "a.txt").exists()
+    assert store.one("SELECT applied FROM approvals WHERE id=?", (child["id"],))["applied"] == 0
     store.decide_approval(store.one("SELECT id FROM approvals WHERE action='merge'")["id"], True)
     await orch.run_until_idle()
     assert states(store) == {"a": "SUCCEEDED", "b": "SUCCEEDED"}
+    assert (project / "a.txt").read_text() == "A"
+    assert (project / "b.txt").read_text() == "B"
     order = [r["task_id"] for r in store.q("SELECT task_id FROM transitions WHERE to_state='RUNNING' ORDER BY id")]
     keys = {r["id"]: r["key"] for r in store.q("SELECT id,key FROM tasks")}
     assert [keys[i] for i in order] == ["a", "b"]
@@ -345,7 +354,8 @@ async def test_extend_completed_run_preserves_attempts_and_checks_existing_edges
     with pytest.raises(PlanError):
         append_tasks(store, rid, additions, cfg)
     await orch.run_until_idle()
-    assert states(store)["b"] == "BLOCKED"
+    assert states(store)["b"] == "SUCCEEDED"
+    assert not (project / "a.txt").exists()
     store.decide_approval(store.one("SELECT id FROM approvals WHERE action='merge'")["id"], True)
     await orch.run_until_idle()
     assert states(store) == {"a": "SUCCEEDED", "b": "SUCCEEDED"}
@@ -408,3 +418,30 @@ async def test_crash_after_merge_reconciles_without_replaying(store, project):
     assert (project / "new.txt").read_text() == "yes"
     assert [row["applied"] for row in store.q("SELECT applied FROM approvals")] == [1]
     assert not store.q("SELECT 1 FROM events WHERE kind='git.merge'")
+
+
+async def test_private_fan_in_and_rejected_parent_preserve_target(store, project):
+    cfg, orch = make(store)
+    p = plan(("left", "[mock:write:left.txt=1]", {"write_scope": ["left.txt"]}),
+             ("right", "[mock:write:right.txt=2]", {"write_scope": ["right.txt"]}),
+             ("join", "[mock:write:joined.txt=done]", {"dependencies": ["left", "right"],
+              "write_scope": ["joined.txt"], "verify": [PYEXISTS("left.txt"), PYEXISTS("right.txt")]}))
+    await go(store, cfg, orch, project, p)
+    assert set(states(store).values()) == {"SUCCEEDED"}
+    for row in store.q("SELECT a.id,t.key FROM approvals a JOIN tasks t ON t.id=a.task_id"):
+        store.decide_approval(row["id"], row["key"] != "right")
+    await orch.run_until_idle()
+    assert (project / "left.txt").read_text() == "1"
+    assert not (project / "right.txt").exists()
+    assert not (project / "joined.txt").exists()
+
+
+async def test_private_fan_in_conflict_never_dispatches_child(store, project):
+    cfg, orch = make(store)
+    p = plan(("left", "[mock:write:shared.txt=left]"), ("right", "[mock:write:shared.txt=right]"),
+             ("join", "noop", {"dependencies": ["left", "right"]}))
+    await go(store, cfg, orch, project, p)
+    child = store.one("SELECT * FROM tasks WHERE key='join'")
+    assert child["state"] == "FAILED" and "dependency integration failed" in child["failure_context"]
+    assert not store.q("SELECT id FROM attempts WHERE task_id=?", (child["id"],))
+    assert not (project / "shared.txt").exists()

@@ -3,7 +3,7 @@
 | Priority | Task and completion evidence | Complexity / risk | Role |
 | --- | --- | --- | --- |
 | Deferred by operator | Exercise both installed CLIs with explicitly authorized real execution in a disposable Git project. Show verified checkpoint, named model or provider default, approval and merged result. Requires provider connectivity and writable provider runtime directories. | High / high | Astra-required |
-| P0 | Integrate verified dependencies in a private task/run worktree so descendants can execute before target merge approval. Exercise concurrent parents, rejected integration and overlapping changes. Cross-process scheduler death and both approval crash boundaries have regression tests. | High / high | Astra-required |
+| P0 | Private dependency integration, including multiple parents, rejected target integration and conflicting changes, has regression coverage. Continue with host verification isolation and immutable per-run execution settings. | High / high | Astra-required |
 | P0 | Complete per-run execution policy and host verification sandbox. Add pre-existing baseline comparisons, explicit acceptance evidence and safe rollback. | High / high | Astra-required |
 | P1 | Add incremental replanning and instructions that invalidate existing verification, reviewer batching and durable session handling. | High / high | Astra-required |
 | P1 | Adopt compatible SQLAlchemy/Alembic migrations, test WAL backup/restore, retention, legacy schema and concurrent startup. | High / high | Astra-required |

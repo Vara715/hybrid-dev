@@ -152,23 +152,7 @@ class Orchestrator:
                 self.store.transition(t["id"], S.FAILED, "dependency failed or was cancelled")
                 progress = True
             elif all(s == "SUCCEEDED" for s in states):
-                ready = True
-                for parent in parents:
-                    commit = json.loads(parent["result"] or "{}").get("commit")
-                    if not commit:
-                        continue
-                    root = self._project_root(parent["project_id"])
-                    rc, _, _ = await wsm.git(root, "merge-base", "--is-ancestor", commit, "HEAD")
-                    if rc:
-                        decision = self.store.one("SELECT status FROM approvals WHERE task_id=? AND action='merge'", (parent["id"],))
-                        if decision and decision["status"] == "REJECTED":
-                            self.store.transition(t["id"], S.FAILED, "required dependency integration was rejected")
-                            progress = True
-                        ready = False
-                        break
-                if not ready:
-                    continue
-                self.store.transition(t["id"], S.READY, "verified dependencies present in project HEAD")
+                self.store.transition(t["id"], S.READY, "all dependency tasks verified")
                 progress = True
         return progress
 
@@ -301,15 +285,21 @@ class Orchestrator:
         started = time.time()
         attempt_id = None
         try:
-            ws = await wsm.prepare(root, tid)
+            inherited = {}
+            for parent_id in self.store.deps(tid):
+                parent = self.store.task(parent_id)
+                inherited.update(json.loads(self.store.meta_get(f"dependencies/{parent_id}") or "{}"))
+                commit = json.loads(parent["result"] or "{}").get("commit")
+                if commit:
+                    inherited[commit] = self.store.meta_get(f"target/{parent_id}")
+            ws = await wsm.prepare(root, tid, inherited)
             if t["base_commit"]:
                 ws.base_commit = t["base_commit"]
             if ws.branch:
-                rc, target, _ = await wsm.git(root, "symbolic-ref", "--short", "HEAD")
-                if rc:
-                    raise RuntimeError("a checked-out target branch is required")
-                if not self.store.meta_get(f"target/{tid}"):
-                    self.store.meta_set(f"target/{tid}", target.strip())
+                with self.store.tx():
+                    if not self.store.meta_get(f"target/{tid}"):
+                        self.store.meta_set(f"target/{tid}", ws.target)
+                    self.store.meta_set(f"dependencies/{tid}", json.dumps(inherited))
             self.store.set_fields(tid, workspace=str(ws.path), branch=ws.branch, base_commit=ws.base_commit,
                                   attempts=t["attempts"] + 1, assigned_model=self.cfg.providers[provider_name].preferred_model)
             if ws.user_changes_present:
@@ -608,6 +598,18 @@ class Orchestrator:
     async def _apply_approvals(self) -> bool:
         progress = False
         for a in self.store.q("SELECT * FROM approvals WHERE status!='PENDING' AND applied=0"):
+            if a["action"] == "merge" and a["status"] == "APPROVED" and a["target_branch"]:
+                inherited = json.loads(self.store.meta_get(f"dependencies/{a['task_id']}") or "{}")
+                if inherited:
+                    root = self._project_root(self.store.task(a["task_id"])["project_id"])
+                    missing = False
+                    for commit in inherited:
+                        rc, _, _ = await wsm.git(root, "merge-base", "--is-ancestor", commit, f"refs/heads/{a['target_branch']}")
+                        if rc:
+                            missing = True
+                            break
+                    if missing:
+                        continue  # keep the decision queued until the upstream changes are integrated
             with self.store.tx() as c:
                 claimed = c.execute("UPDATE approvals SET applied=-1 WHERE id=? AND applied=0", (a["id"],)).rowcount
             if not claimed:

@@ -13,3 +13,5 @@ Schema v8 stores the source branch, target branch and verified SHA on each new m
 Project/file workflow execution now records the approved argv, digest and run ID in the same transaction that creates the DAG. The existing CLI trust gate and REST global verifier allowlist remain in force. The workflow/planner test module passed 21 tests.
 
 The two-process ownership regression starts a separate Python scheduler, observes its durable RUNNING attempt, ticks a competing scheduler, kills the owner and observes one INTERRUPTED attempt without replay. The focused test passed. Remaining P0 work includes executing dependent work privately before target integration, and racing multiple parallel dependency merges. Current dependency tests cover waiting for operator-approved integration.
+
+Private dependency integration is implemented. The orchestrator and planner/workflow modules passed 52 tests, followed by 2 additional multi-parent regressions. A child can verify before any target merge. Early child target approvals wait for the exact inherited commits. A conflicting private merge fails before a provider attempt. See OPERATIONS.md.

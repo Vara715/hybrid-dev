@@ -114,7 +114,7 @@ def test_run_workflow_end_to_end_with_approval_gate(project):
     r = runner.invoke(cli, ["run", "--workflow", "demo", "--input", "thing=Z", "--mock", "--project", str(project), "--json"])
     assert r.exit_code == 3, r.output                      # waits for the approval gate on stage b
     states = json.loads(r.output.split("\n", 0)[0])["states"]
-    assert states == {"SUCCEEDED": 1, "BLOCKED": 1}
+    assert states == {"SUCCEEDED": 1, "WAITING_APPROVAL": 1}
     from hybriddev.core.service import open_store
     store = open_store()
     approval = store.one("SELECT id FROM approvals WHERE action='merge'")

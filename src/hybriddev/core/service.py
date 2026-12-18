@@ -18,7 +18,7 @@ def open_store() -> Store:
 
 
 def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, profile: str | None = None,
-                documents: tuple[Document, ...] = ()) -> str:
+                documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None) -> str:
     from hybriddev.ingest.documents import attach
     from hybriddev.orchestration.router import WEIGHTS
 
@@ -39,6 +39,18 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
         store.add_tasks(rid, pid, specs)
         for document in documents:
             attach(store, pid, rid, document)
+        if approved_workflow:
+            import hashlib
+            import json
+
+            from hybriddev.security.policy import redact
+
+            commands = [argv for task in plan.tasks for argv in task.verify]
+            encoded = json.dumps(commands, ensure_ascii=False)
+            store.audit("user", "workflow.verification.approved", json.dumps({
+                "run": rid, "workflow": approved_workflow, "commands": redact(encoded),
+                "sha256": hashlib.sha256(encoded.encode()).hexdigest(),
+            }))
         store.audit("user", "run.submit", rid)
     return rid
 

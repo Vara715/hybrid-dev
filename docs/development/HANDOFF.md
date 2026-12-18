@@ -9,3 +9,5 @@ Use the repository virtual environment for the baseline. The system Python here 
 The GitHub repository is Vara715/hybrid-dev. The mounted Git index is read-only in this environment. Commits are based on its main branch using GIT_DIR=.hybriddev/history.git and GIT_WORK_TREE=. . GitHub DNS is unavailable here. The dashboard TypeScript hook now authenticates in the first WebSocket frame and waits for acknowledgement before accepting events. The Python API/auth integration modules passed 10 tests. Rebuild the frontend before using the bundled live view.
 
 Schema v8 stores the source branch, target branch and verified SHA on each new merge approval. Applying or reconciling a decision reads that immutable binding. Legacy unbound decisions require manual inspection. Focused migration/merge/crash checks passed 11 tests, including simulated death immediately before and after the Git merge.
+
+Project/file workflow execution now records the approved argv, digest and run ID in the same transaction that creates the DAG. The existing CLI trust gate and REST global verifier allowlist remain in force. The workflow/planner test module passed 21 tests.

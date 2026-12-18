@@ -98,6 +98,15 @@ def test_project_workflows_are_untrusted(tmp_path, project):
     assert load_workflow("evil", project)[1] == "project"
     r = runner.invoke(cli, ["run", "--workflow", "evil", "--input", "thing=Z", "--mock", "--project", str(project)])
     assert r.exit_code == 2 and "untrusted project" in r.output
+    from hybriddev.core.service import open_store
+    store = open_store()
+    assert not store.q("SELECT id FROM runs")
+    accepted = runner.invoke(cli, ["run", "--workflow", "evil", "--input", "thing=Z", "--mock",
+                                   "--project", str(project), "--trust-commands"])
+    assert accepted.exit_code == 3, accepted.output
+    decision = json.loads(store.one("SELECT detail FROM audit WHERE action='workflow.verification.approved'")["detail"])
+    assert json.loads(decision["commands"]) == [["python", "-c", "pass"]]
+    assert decision["run"] == store.one("SELECT id FROM runs")["id"]
 
 
 def test_run_workflow_end_to_end_with_approval_gate(project):

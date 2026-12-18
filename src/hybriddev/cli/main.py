@@ -137,6 +137,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         if mock:
             _mock_only(cfg)
         notes: list[str] = []
+        approved_workflow = None
         if workflow:
             wf, origin = load_workflow(workflow, root)
             vals = _parse_inputs(input_)
@@ -144,9 +145,11 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             if cmds and origin in ("file", "project") and not trust_commands:
                 out.print(f"[yellow]workflow {wf.name!r} comes from an untrusted {origin} and would execute:[/yellow]")
                 for c in cmds:
-                    out.print("  " + " ".join(c))
+                    out.print(json.dumps(c), markup=False)
                 out.print("re-run with --trust-commands after reviewing them, or `hybrid workflow import` it")
                 raise typer.Exit(EXIT_USAGE)
+            if cmds and origin in ("file", "project"):
+                approved_workflow = wf.name
             plan: Plan = instantiate(wf, vals)
             text = text or f"workflow:{wf.name} {vals}"
         elif plan_file:
@@ -181,7 +184,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             out.print("not sent; re-run with --allow-sensitive to confirm")
             raise typer.Exit(EXIT_USAGE)
     store = open_store()
-    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs))
+    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs), approved_workflow=approved_workflow)
 
     async def go():
         orch = Orchestrator(store, cfg, Registry(cfg))

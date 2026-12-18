@@ -356,7 +356,8 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
         except WorkflowError as e:
             raise HTTPException(422, {"error": str(e)})
         check_commands(plan)
-        return {"run_id": submit_plan(store, cfg, root, f"workflow:{name}", plan)}
+        approved = wf.name if cmds and origin in ("file", "project") else None
+        return {"run_id": submit_plan(store, cfg, root, f"workflow:{name}", plan, approved_workflow=approved)}
 
     @app.get("/api/v1/plugins", dependencies=[Depends(auth)])
     def plugins():

@@ -85,7 +85,7 @@ def append_tasks(store: Store, run_id: str, additions: list[PlanTask], cfg: Conf
                 spec["provider_policy"] = policy
             spec["verify"].extend(cmd for cmd in required if cmd not in spec["verify"])
         keys = store.add_tasks(run_id, run["project_id"], new_specs)
-        c.execute("UPDATE runs SET state='ACTIVE' WHERE id=?", (run_id,))
+        c.execute("UPDATE runs SET state='ACTIVE' WHERE id=? AND state!='PAUSED'", (run_id,))
         store.audit("user", "run.extend", f"{run_id} {list(keys)}")
         store.emit("run.extended", run_id, None, {"tasks": keys})
         return keys
@@ -103,6 +103,21 @@ def plan_for_prompt(prompt: str, mode: str | None = None) -> Plan:
 
 
 # ---- operator controls shared by CLI, TUI and API (all act on the one authoritative store) ----
+def set_run_paused(store: Store, run_id: str, paused: bool) -> str:
+    state = "PAUSED" if paused else "ACTIVE"
+    with store.tx() as c:
+        run = store.one("SELECT state FROM runs WHERE id=?", (run_id,))
+        if not run:
+            raise KeyError(run_id)
+        if run["state"] not in ("ACTIVE", "PAUSED"):
+            raise ValueError(f"run is {run['state']}")
+        if run["state"] != state:
+            c.execute("UPDATE runs SET state=? WHERE id=?", (state, run_id))
+            store.audit("user", "run.pause" if paused else "run.unpause", run_id)
+            store.emit("run.state", run_id, None, {"state": state})
+    return state
+
+
 def pause_task(store: Store, task_id: str) -> str:
     """Pause a task that has not started. Running tasks can only be cancelled (no provider supports live pause)."""
     from hybriddev.core.models import TaskState as S

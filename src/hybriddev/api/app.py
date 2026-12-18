@@ -29,6 +29,7 @@ from hybriddev.core.service import (
     pause_task,
     plan_for_prompt,
     reassign_task,
+    set_run_paused,
     submit_plan,
     unpause_task,
 )
@@ -180,6 +181,15 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
             raise HTTPException(404, {"error": "unknown run"})
         except PlanError as exc:
             raise HTTPException(422, {"error": str(exc)})
+
+    @app.post("/api/v1/runs/{run_id}/{operation}", dependencies=[Depends(auth)])
+    def run_dispatch(run_id: str, operation: Literal["pause", "unpause"]):
+        try:
+            return {"state": set_run_paused(store, run_id, operation == "pause")}
+        except KeyError:
+            raise HTTPException(404, {"error": "unknown run"})
+        except ValueError as exc:
+            raise HTTPException(409, {"error": str(exc)}) from exc
 
     @app.get("/api/v1/documents", dependencies=[Depends(auth)])
     def documents(run_id: str | None = None):

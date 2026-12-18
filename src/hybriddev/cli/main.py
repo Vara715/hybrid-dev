@@ -547,16 +547,22 @@ def resume(task_id: str | None = typer.Argument(None), discard_changes: bool = t
 
 
 @app.command()
-def pause(task_id: str) -> None:
-    """Pause a task that has not started yet."""
-    from hybriddev.core.service import pause_task
-    out.print(pause_task(open_store(), task_id))
+def pause(task_id: str, run: bool = typer.Option(False, "--run", help="pause new dispatches for this run ID")) -> None:
+    """Pause a queued task, or suspend new assignments for a run."""
+    from hybriddev.core.service import pause_task, set_run_paused
+    try:
+        out.print(set_run_paused(open_store(), task_id, True) if run else pause_task(open_store(), task_id))
+    except (ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()
-def unpause(task_id: str) -> None:
-    from hybriddev.core.service import unpause_task
-    out.print(unpause_task(open_store(), task_id))
+def unpause(task_id: str, run: bool = typer.Option(False, "--run", help="allow new dispatches for this run ID")) -> None:
+    from hybriddev.core.service import set_run_paused, unpause_task
+    try:
+        out.print(set_run_paused(open_store(), task_id, False) if run else unpause_task(open_store(), task_id))
+    except (ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()

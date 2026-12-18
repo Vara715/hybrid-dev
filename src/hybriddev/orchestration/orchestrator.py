@@ -204,7 +204,7 @@ class Orchestrator:
         progress = await self._tick_dependencies()
         progress |= await self._apply_approvals()
         cands = self.store.q(
-            "SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.state IN ('READY','WAITING_QUOTA') "
+            "SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id JOIN runs r ON r.id=t.run_id WHERE r.state='ACTIVE' AND t.state IN ('READY','WAITING_QUOTA') "
             "ORDER BY p.priority, t.seq, t.created_at")
         per_run: dict[str, int] = {}
         per_project: dict[str, int] = {}
@@ -251,8 +251,15 @@ class Orchestrator:
             slot = provider_slot(self.store.path, d.provider, cfg.providers[d.provider].max_concurrency)
             if slot is None:
                 continue
-            self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
-                                  lease_owner=self.owner, lease_expires=time.time() + cfg.execution.lease_seconds)
+            with self.store.tx():
+                available = self.store.one("SELECT t.id FROM tasks t JOIN runs r ON r.id=t.run_id "
+                                           "WHERE t.id=? AND r.state='ACTIVE' AND t.state=? AND t.spec=?",
+                                           (t["id"], t["state"], t["spec"]))
+                if not available:
+                    slot.release()
+                    continue
+                self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
+                                      lease_owner=self.owner, lease_expires=time.time() + cfg.execution.lease_seconds)
             running_by_provider[d.provider] = running_by_provider.get(d.provider, 0) + 1
             per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
             self._provider_of[t["id"]] = d.provider

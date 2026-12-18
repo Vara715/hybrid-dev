@@ -19,3 +19,5 @@ Private dependency integration is implemented. The orchestrator and planner/work
 Manifest-based check discovery is available through hybrid checks and hybrid run --discover-checks. The discovery and planner/workflow test modules passed 23 tests. Use the configured verification profile for preauthorized routine checks. See the operations guide for discovery scope.
 
 Checkpoint recovery now shares one implementation between CLI and authenticated REST. The focused restore integration test passed using real Git and verifies preservation of staged, unstaged and private worktree edits. A failed verifier result disqualifies restoration.
+
+New runs persist execution settings atomically with submission. REST reads project settings against host configuration. Tests cover a restarted scheduler honoring the submitted zero-call budget, single-attempt policy, review and baseline settings, DAG extension and model/effort across implementation and review. Focused run-policy/review/core checks passed 23 tests. Run-policy and both stand-in adapter modules passed 19 tests after the model binding change.

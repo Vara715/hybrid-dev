@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hybriddev.orchestration.ownership import provider_slot
+from hybriddev.orchestration.router import Router
 from hybriddev.providers.base import EventKind, ExecutionRequest
 from hybriddev.security.policy import redact
 from hybriddev.workspace import manager as wsm
@@ -86,7 +87,7 @@ def _parse(text: str) -> tuple[str, list[str]] | None:
     return v, findings
 
 
-async def run_review(orch, tid: str, spec: dict, ws, changed: list[str], impl_provider: str, attempt: int, run_profile: str) -> ReviewOutcome:
+async def run_review(orch, run_cfg, tid: str, spec: dict, ws, changed: list[str], impl_provider: str, attempt: int, run_profile: str) -> ReviewOutcome:
     running: dict[str, int] = {}
     for k, pv in orch._provider_of.items():
         if k in orch._running:
@@ -95,10 +96,11 @@ async def run_review(orch, tid: str, spec: dict, ws, changed: list[str], impl_pr
     rspec = {"role": "reviewer", "complexity": spec["complexity"], "risk": spec["risk"], "category": "review",
              "provider_policy": spec.get("provider_policy")}
     profile = run_profile if run_profile != "manual" else "balanced"
-    d = orch.router.route(rspec, orch.caps, running, profile, exclude={impl_provider}, strict_role=True)
+    router = Router(run_cfg, orch.store, orch.quota)
+    d = router.route(rspec, orch.caps, running, profile, exclude={impl_provider}, strict_role=True)
     same = False
     if d.provider is None:
-        d = orch.router.route(rspec, orch.caps, running, profile, strict_role=True)
+        d = router.route(rspec, orch.caps, running, profile, strict_role=True)
         same = d.provider is not None
     with orch.store.tx() as c:
         c.execute("INSERT INTO routing_decisions(task_id,provider,score,explanation,ts) VALUES(?,?,?,?,?)",
@@ -117,9 +119,10 @@ async def run_review(orch, tid: str, spec: dict, ws, changed: list[str], impl_pr
     terminal = None
     with tempfile.TemporaryDirectory(prefix="hybrid-review-") as scratch:
         req = ExecutionRequest(task_id=f"{tid}-review", project_id="review", workspace=Path(scratch), instructions=prompt,
-                               model=orch.cfg.providers[d.provider].preferred_model, allowed_scope=[], permission_policy="read-only",
-                               timeout=orch.cfg.execution.task_timeout_seconds)
-        cfg = orch.cfg.providers[d.provider]
+                               model=run_cfg.providers[d.provider].preferred_model, reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
+                               allowed_scope=[], permission_policy="read-only",
+                               timeout=run_cfg.execution.task_timeout_seconds)
+        cfg = run_cfg.providers[d.provider]
         slot = provider_slot(orch.store.path, d.provider, cfg.max_concurrency)
         if slot is None:
             return _record(orch, tid, attempt, ReviewOutcome("unavailable", note="reviewer at capacity"))

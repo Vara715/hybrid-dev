@@ -14,6 +14,7 @@ from hybriddev.context.indexer import build_context, index_project
 from hybriddev.core.models import TERMINAL, TaskState
 from hybriddev.orchestration.ownership import SchedulerLock, provider_slot
 from hybriddev.orchestration.router import Router
+from hybriddev.orchestration.run_policy import effective_config
 from hybriddev.providers.base import EventKind, ExecutionRequest
 from hybriddev.providers.registry import Registry
 from hybriddev.quota.manager import QuotaManager
@@ -29,7 +30,6 @@ class Orchestrator:
     def __init__(self, store: Store, cfg: Config, registry: Registry, quota: QuotaManager | None = None):
         self.store, self.cfg, self.registry = store, cfg, registry
         self.quota = quota or QuotaManager(store)
-        self.router = Router(cfg, store, self.quota)
         self.policy = Policy(cfg)
         self.owner = f"orch-{os.getpid()}"
         self._running: dict[str, asyncio.Task] = {}      # task id -> asyncio task
@@ -206,9 +206,12 @@ class Orchestrator:
         cands = self.store.q(
             "SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.state IN ('READY','WAITING_QUOTA') "
             "ORDER BY p.priority, t.seq, t.created_at")
+        per_run: dict[str, int] = {}
         per_project: dict[str, int] = {}
         for t in self._running:
-            pid = self.store.task(t)["project_id"]
+            active = self.store.task(t)
+            pid = active["project_id"]
+            per_run[active["run_id"]] = per_run.get(active["run_id"], 0) + 1
             per_project[pid] = per_project.get(pid, 0) + 1
         running_by_provider: dict[str, int] = {}
         for tid, pv in self._provider_of.items():
@@ -220,12 +223,15 @@ class Orchestrator:
             if len(self._running) >= self.cfg.execution.max_parallel_tasks:
                 break
             spec = json.loads(t["spec"])
-            if t["project_id"] not in per_project and len(per_project) >= self.cfg.execution.max_active_projects:
+            cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
+            if per_run.get(t["run_id"], 0) >= cfg.execution.max_parallel_tasks:
+                continue
+            if t["project_id"] not in per_project and len(per_project) >= cfg.execution.max_active_projects:
                 continue
             if any(scopes_overlap(spec["write_scope"], s) for s in self._active_scopes(t["project_id"], t["id"])):
                 continue  # conflicting write scope: serialize
             exclude = {t["assigned_provider"]} if t["escalated"] and t["assigned_provider"] else set()
-            d = self.router.route(spec, self.caps, running_by_provider, self._run_profile(t["run_id"]), exclude)
+            d = Router(cfg, self.store, self.quota).route(spec, self.caps, running_by_provider, self._run_profile(t["run_id"]), exclude)
             last = self.store.one("SELECT provider,explanation FROM routing_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
             explanation = json.dumps(d.explanation)
             if d.provider is not None or not last or last["provider"] or last["explanation"] != explanation:
@@ -242,15 +248,16 @@ class Orchestrator:
                     self.store.emit("task.waiting_quota", t["run_id"], t["id"], {})
                     progress = True
                 continue
-            slot = provider_slot(self.store.path, d.provider, self.cfg.providers[d.provider].max_concurrency)
+            slot = provider_slot(self.store.path, d.provider, cfg.providers[d.provider].max_concurrency)
             if slot is None:
                 continue
             self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
-                                  lease_owner=self.owner, lease_expires=time.time() + self.cfg.execution.lease_seconds)
+                                  lease_owner=self.owner, lease_expires=time.time() + cfg.execution.lease_seconds)
             running_by_provider[d.provider] = running_by_provider.get(d.provider, 0) + 1
             per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
             self._provider_of[t["id"]] = d.provider
-            task = asyncio.create_task(self._execute(t["id"], d.provider, slot))
+            per_run[t["run_id"]] = per_run.get(t["run_id"], 0) + 1
+            task = asyncio.create_task(self._execute(t["id"], d.provider, slot, cfg))
             task.add_done_callback(lambda done, lock=slot: lock.release())
             self._running[t["id"]] = task
             progress = True
@@ -271,17 +278,17 @@ class Orchestrator:
         return {r["state"]: r["n"] for r in self.store.q("SELECT state, COUNT(*) n FROM tasks GROUP BY state")}
 
     # ---------- execution ----------
-    async def _heartbeat(self, tid: str) -> None:
+    async def _heartbeat(self, tid: str, lease_seconds: int) -> None:
         while True:
-            await asyncio.sleep(self.cfg.execution.lease_seconds / 3)
-            self.store.set_fields(tid, lease_expires=time.time() + self.cfg.execution.lease_seconds)
+            await asyncio.sleep(lease_seconds / 3)
+            self.store.set_fields(tid, lease_expires=time.time() + lease_seconds)
 
-    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock) -> None:
+    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock, cfg: Config) -> None:
         t = self.store.task(tid)
         spec = json.loads(t["spec"])
         root = self._project_root(t["project_id"])
         provider = self.registry.providers[provider_name]
-        hb = asyncio.create_task(self._heartbeat(tid))
+        hb = asyncio.create_task(self._heartbeat(tid, cfg.execution.lease_seconds))
         started = time.time()
         attempt_id = None
         try:
@@ -301,14 +308,14 @@ class Orchestrator:
                         self.store.meta_set(f"target/{tid}", ws.target)
                     self.store.meta_set(f"dependencies/{tid}", json.dumps(inherited))
             self.store.set_fields(tid, workspace=str(ws.path), branch=ws.branch, base_commit=ws.base_commit,
-                                  attempts=t["attempts"] + 1, assigned_model=self.cfg.providers[provider_name].preferred_model)
+                                  attempts=t["attempts"] + 1, assigned_model=cfg.providers[provider_name].preferred_model)
             if ws.user_changes_present:
                 self.store.emit("workspace.user_changes", t["run_id"], tid,
                                 {"note": "uncommitted user changes in project root are untouched; task worktree starts from HEAD"})
             self.store.transition(tid, S.RUNNING, f"started on {provider_name} ({ws.mode})")
             with self.store.tx() as c:
                 cur = c.execute("INSERT INTO attempts(task_id,provider,model,started) VALUES(?,?,?,?)",
-                                (tid, provider_name, self.cfg.providers[provider_name].preferred_model, started))
+                                (tid, provider_name, cfg.providers[provider_name].preferred_model, started))
                 attempt_id = cur.lastrowid
             mode = self.store.one("SELECT mode FROM runs WHERE id=?", (t["run_id"],))["mode"]
             direct = mode == "direct" and not spec.get("files")
@@ -321,13 +328,14 @@ class Orchestrator:
                     prior.append(f"Untrusted dependency output ({parent}): {previous['summary'][:1500]}")
             ctx = build_context(self.store, t["project_id"], spec, prior=prior,
                                 run_id=t["run_id"], retrieve_files=not direct, revision=ws.base_commit)
-            if self.cfg.verification.baseline:
-                await establish_baseline(self.store, tid, spec["verify"], ws, self.cfg.execution.verify_timeout_seconds)
+            if cfg.verification.baseline:
+                await establish_baseline(self.store, tid, spec["verify"], ws, cfg.execution.verify_timeout_seconds)
             before = None if ws.mode == "worktree" else wsm.snapshot(ws.path)
             instr = spec["description"] + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
             req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
-                                   model=self.cfg.providers[provider_name].preferred_model, allowed_scope=spec["write_scope"],
-                                   timeout=self.cfg.execution.task_timeout_seconds)
+                                   model=cfg.providers[provider_name].preferred_model, reasoning_effort=cfg.providers[provider_name].reasoning_effort,
+                                   allowed_scope=spec["write_scope"],
+                                   timeout=cfg.execution.task_timeout_seconds)
             terminal = None
             output_tail: list[str] = []
 
@@ -342,7 +350,7 @@ class Orchestrator:
                         terminal = ev
                         return
 
-            limit = self.cfg.providers[provider_name].max_calls_24h
+            limit = cfg.providers[provider_name].max_calls_24h
             if not self.quota.reserve_call(provider_name, limit, "implementation", tid):
                 self._close_attempt(attempt_id, "local_budget")
                 self.store.transition(tid, S.WAITING_QUOTA, "local 24-hour call budget reached", lease_owner=None)
@@ -429,7 +437,8 @@ class Orchestrator:
     async def _verify_and_finish(self, tid, t, spec, pname, ws, before, started) -> None:
         run_id = t["run_id"]
         self.store.transition(tid, S.VERIFYING, "provider finished; verifying (exit status alone is not success)")
-        results = await run_verification(spec["verify"], ws.path, self.cfg.execution.verify_timeout_seconds)
+        cfg = effective_config(self.store, run_id, spec, self.cfg)
+        results = await run_verification(spec["verify"], ws.path, cfg.execution.verify_timeout_seconds)
         checked_at = time.time()
         if ws.mode == "worktree":
             expected_head = self.store.meta_get(f"checkpoint/{tid}") or ws.base_commit
@@ -514,12 +523,13 @@ class Orchestrator:
 
     async def _review(self, tid, t, spec, ws, changed, pname):
         from hybriddev.review.engine import ReviewOutcome, needed, run_review
-        if not needed(self.cfg, spec):
+        cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
+        if not needed(cfg, spec):
             return ReviewOutcome("skipped")
         self.store.transition(tid, S.REVIEWING, "risk-based agent review (deterministic checks already passed)")
         try:
-            async with asyncio.timeout(self.cfg.execution.task_timeout_seconds):
-                return await run_review(self, tid, spec, ws, changed, pname, self.store.task(tid)["attempts"], self._run_profile(t["run_id"]))
+            async with asyncio.timeout(cfg.execution.task_timeout_seconds):
+                return await run_review(self, cfg, tid, spec, ws, changed, pname, self.store.task(tid)["attempts"], self._run_profile(t["run_id"]))
         except TimeoutError:
             return ReviewOutcome("unavailable", note="review timed out")
 
@@ -527,7 +537,7 @@ class Orchestrator:
         with self.store.tx():
             self.store.transition(tid, S.SUCCEEDED, reason, result=json.dumps(result), lease_owner=None, lease_expires=None)
             row = self.store.task(tid)
-            if self.cfg.optimization.learning_enabled:
+            if effective_config(self.store, task["run_id"], json.loads(row["spec"]), self.cfg).optimization.learning_enabled:
                 stats.record(self.store, row["assigned_provider"], json.loads(row["spec"])["category"],
                              True, result.get("duration", 0.0))
             if row["branch"] and result.get("commit"):
@@ -540,7 +550,8 @@ class Orchestrator:
         """Failure-specific recovery: bounded retries with focused context, one escalation, then FAILED."""
         why = redact(why)
         self._close_attempt(attempt_id, kind, why)
-        if self.cfg.optimization.learning_enabled and kind in ("implementation", "verification", "review"):
+        cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
+        if cfg.optimization.learning_enabled and kind in ("implementation", "verification", "review"):
             stats.record(self.store, pname, spec["category"], False, time.time() - started)
         row = self.store.task(tid)
         ctx = redact(why)[-1500:]
@@ -551,11 +562,11 @@ class Orchestrator:
             self.store.transition(tid, S.FAILED, f"unsupported capability: {why}"[:500], failure_context=ctx, lease_owner=None)
         elif state == S.ASSIGNED:  # failed before the provider started (infrastructure problem)
             self.store.transition(tid, S.FAILED, f"could not start: {why}"[:500], failure_context=ctx, lease_owner=None)
-        elif row["attempts"] < (spec.get("max_attempts") or self.cfg.execution.max_attempts):
+        elif row["attempts"] < (spec.get("max_attempts") or cfg.execution.max_attempts):
             self.store.transition(tid, S.RETRY_PENDING, f"{kind} failure; retrying with focused failure context",
                                   failure_context=ctx, lease_owner=None)
             self.store.transition(tid, S.READY, "retry")
-        elif not row["escalated"] and self.cfg.routing.automatic_fallback:
+        elif not row["escalated"] and cfg.routing.automatic_fallback:
             self.store.transition(tid, S.ESCALATED, f"retries exhausted on {pname}; escalating to a different provider",
                                   failure_context=ctx, escalated=1, lease_owner=None)
             self.store.transition(tid, S.READY, "escalated")

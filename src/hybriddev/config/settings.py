@@ -157,38 +157,39 @@ def _read(path: Path) -> dict[str, Any]:
     return data
 
 
-def load_config(project_root: Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
-    raw = Config().model_dump()
-    layers = [_read(global_config_path())]
+def _project_layer(project_root: Path, global_cfg: dict) -> dict:
+    local = _read(project_root / ".hybriddev" / "config.yaml")
+    # Executables and host security settings must originate from user-owned configuration.
+    for key in ("security", "budget", "server"):
+        if key in local and local[key] != global_cfg[key]:
+            raise ConfigError(f"configure {key} in the global config: {global_config_path()}")
+    verification = local.get("verification")
+    if isinstance(verification, dict) and "profiles" in verification:
+        raise ConfigError(f"define verification commands in {global_config_path()}")
+    providers = local.get("providers", {})
+    if isinstance(providers, dict):
+        for name, value in providers.items():
+            if isinstance(value, dict):
+                trusted_provider = global_cfg["providers"].get(name, {})
+                for field in ("max_concurrency", "max_calls_24h"):
+                    maximum = trusted_provider.get(field)
+                    if maximum is not None and field in value:
+                        local_value = value[field]
+                        if not isinstance(local_value, int) or local_value > maximum:
+                            raise ConfigError(f"project {name}.{field} exceeds global limit {maximum}")
+            if isinstance(value, dict) and "executable" in value:
+                trusted = global_cfg["providers"].get(name, {}).get("executable")
+                if value["executable"] != trusted:
+                    raise ConfigError(f"configure the executable for {name} in {global_config_path()}")
+    return local
+
+
+def load_config(project_root: Path | None = None, overrides: dict[str, Any] | None = None,
+                *, base: Config | None = None) -> Config:
+    raw = base.model_dump() if base is not None else _merge(Config().model_dump(), _read(global_config_path()))
     if project_root:
-        local = _read(project_root / ".hybriddev" / "config.yaml")
-        global_cfg = _merge(raw, layers[0])
-        # Executables and host security settings must originate from user-owned configuration.
-        for key in ("security", "budget", "server"):
-            if key in local and local[key] != global_cfg[key]:
-                raise ConfigError(f"configure {key} in the global config: {global_config_path()}")
-        verification = local.get("verification")
-        if isinstance(verification, dict) and "profiles" in verification:
-            raise ConfigError(f"define verification commands in {global_config_path()}")
-        providers = local.get("providers", {})
-        if isinstance(providers, dict):
-            for name, value in providers.items():
-                if isinstance(value, dict):
-                    trusted_provider = global_cfg["providers"].get(name, {})
-                    for field in ("max_concurrency", "max_calls_24h"):
-                        maximum = trusted_provider.get(field)
-                        if maximum is not None and field in value:
-                            local_value = value[field]
-                            if not isinstance(local_value, int) or local_value > maximum:
-                                raise ConfigError(f"project {name}.{field} exceeds global limit {maximum}")
-                if isinstance(value, dict) and "executable" in value:
-                    trusted = global_cfg["providers"].get(name, {}).get("executable")
-                    if value["executable"] != trusted:
-                        raise ConfigError(f"configure the executable for {name} in {global_config_path()}")
-        layers.append(local)
-    layers.append(overrides or {})
-    for layer in layers:
-        raw = _merge(raw, layer)
+        raw = _merge(raw, _project_layer(project_root, raw))
+    raw = _merge(raw, overrides or {})
     try:
         return Config.model_validate(raw)
     except ValidationError as e:

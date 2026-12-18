@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from hybriddev import __version__
-from hybriddev.config.settings import data_dir, load_config
+from hybriddev.config.settings import ConfigError, data_dir, load_config
 from hybriddev.core.models import Plan
 from hybriddev.core.plan import PlanError, parse_plan
 from hybriddev.core.proc import run_capture
@@ -128,6 +128,12 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
         if scheme.lower() != "bearer" or not credential.isascii() or not secrets.compare_digest(credential, token):
             raise HTTPException(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
 
+    def project_config(root):
+        try:
+            return load_config(root, base=cfg)
+        except (ConfigError, OSError) as exc:
+            raise HTTPException(422, {"error": str(exc)}) from exc
+
     def check_commands(plan):
         commands = [cmd for task in plan.tasks for cmd in task.verify]
         if not cfg.verification.allows_remote_commands(commands):
@@ -151,17 +157,18 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
         except PlanError as e:
             raise HTTPException(422, {"error": str(e)})
         check_commands(plan)
+        run_cfg = project_config(root)
         from hybriddev.ingest.documents import IngestError, ingest
         docs = []
         try:
             for a in body.attachments:  # API callers may only attach files within the project (path-traversal guard)
-                docs.append(ingest(root / a, cfg.ingest.max_file_mb, cfg.ingest.max_text_chars, root=root))
+                docs.append(ingest(root / a, min(cfg.ingest.max_file_mb, run_cfg.ingest.max_file_mb), min(cfg.ingest.max_text_chars, run_cfg.ingest.max_text_chars), root=root))
         except IngestError as e:
             raise HTTPException(422, {"error": str(e)})
         flagged = [d.meta.get("name") for d in docs if d.sensitive]
         if flagged and not body.allow_sensitive:
             raise HTTPException(409, {"error": "attachments look sensitive; set allow_sensitive=true to send them to providers", "files": flagged})
-        rid = submit_plan(store, cfg, root, body.prompt, plan, body.profile, tuple(docs))
+        rid = submit_plan(store, run_cfg, root, body.prompt, plan, body.profile, tuple(docs))
         return {"run_id": rid}
 
     @app.post("/api/v1/runs/{run_id}/tasks", dependencies=[Depends(auth)], status_code=201)
@@ -367,7 +374,7 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
             raise HTTPException(422, {"error": str(e)})
         check_commands(plan)
         approved = wf.name if cmds and origin in ("file", "project") else None
-        return {"run_id": submit_plan(store, cfg, root, f"workflow:{name}", plan, approved_workflow=approved)}
+        return {"run_id": submit_plan(store, project_config(root), root, f"workflow:{name}", plan, approved_workflow=approved)}
 
     @app.get("/api/v1/plugins", dependencies=[Depends(auth)])
     def plugins():

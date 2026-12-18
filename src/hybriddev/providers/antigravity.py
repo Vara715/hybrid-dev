@@ -93,7 +93,8 @@ class AntigravityProvider(Provider):
             return
         argv = [exe, "--sandbox", "--mode", "accept-edits", "--disable-slash-commands", "--settings",
                 '{"useG1Credits":false,"toolPermission":"request-review","allowNonWorkspaceAccess":false}', "--output-format", "json"]
-        for flag, value in (("--model", req.model), ("--effort", self.cfg.reasoning_effort), ("--conversation", req.session)):
+        effort = req.reasoning_effort if "reasoning_effort" in req.model_fields_set else self.cfg.reasoning_effort
+        for flag, value in (("--model", req.model), ("--effort", effort), ("--conversation", req.session)):
             if value is None:
                 continue
             if flag not in flags:

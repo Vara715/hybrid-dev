@@ -58,6 +58,7 @@ class ExecutionRequest(BaseModel):
     project_id: str
     workspace: Path
     model: str | None = None
+    reasoning_effort: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,32}$")
     instructions: str
     context: str = ""
     allowed_scope: list[str] = ["**"]

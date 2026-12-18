@@ -84,11 +84,12 @@ class CodexProvider(Provider):
             argv.extend(["--model", req.model])
         if "--skip-git-repo-check" in self._exec_help and not (req.workspace / ".git").exists():
             argv.append("--skip-git-repo-check")
-        if self.cfg.reasoning_effort:
+        effort = req.reasoning_effort if "reasoning_effort" in req.model_fields_set else self.cfg.reasoning_effort
+        if effort:
             if "--config" not in self._exec_help or "model_reasoning_effort" not in self._exec_help:
                 yield ProviderEvent(kind=EventKind.FAILED, text="reasoning effort unavailable", data={"unsupported": True})
                 return
-            argv.extend(["--config", "model_reasoning_effort=" + json.dumps(self.cfg.reasoning_effort)])
+            argv.extend(["--config", "model_reasoning_effort=" + json.dumps(effort)])
         structured = "--json" in self._exec_help
         if structured:
             argv.append("--json")

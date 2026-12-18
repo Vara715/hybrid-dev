@@ -48,7 +48,7 @@ class Router:
             policy = spec.get("provider_policy")
             if policy is not None:
                 selected = policy.get(name)
-                if not selected or any(selected.get(key) != getattr(pcfg, key) for key in ("executable", "preferred_model")):
+                if not selected or any(selected.get(key) != getattr(pcfg, key) for key in ("executable", "preferred_model", "reasoning_effort")):
                     why.append(f"{name}: unavailable under the submitted provider policy")
                     continue
             if c.authenticated is False:

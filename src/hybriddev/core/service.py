@@ -21,6 +21,7 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
                 documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None) -> str:
     from hybriddev.ingest.documents import attach
     from hybriddev.orchestration.router import WEIGHTS
+    from hybriddev.orchestration.run_policy import save_settings
 
     validate_tasks(plan.tasks)
     selected = profile or cfg.optimization.profile
@@ -31,6 +32,7 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
     with store.tx():
         pid = store.add_project(root)
         rid = store.create_run(pid, prompt, plan.mode, selected)
+        save_settings(store, rid, cfg)
         specs = [dict(t.model_dump(), provider_policy=providers) for t in plan.tasks]
         if cfg.verification.default_profile:
             required = cfg.verification.profiles[cfg.verification.default_profile]
@@ -72,12 +74,16 @@ def append_tasks(store: Store, run_id: str, additions: list[PlanTask], cfg: Conf
                     for spec in specs]
         validate_tasks(existing + additions)
         policy = specs[0].get("provider_policy") if specs else None
+        saved = store.meta_get(f"settings/{run_id}")
+        verification = Config.model_validate_json(saved).verification if saved else cfg.verification
+        required = verification.profiles.get(verification.default_profile, [])
+        if not cfg.verification.allows_remote_commands(required):
+            raise PlanError("the run's verification profile contains commands no longer authorized on this host")
         new_specs = [task.model_dump() for task in additions]
         for spec in new_specs:
             if policy is not None:
                 spec["provider_policy"] = policy
-            if cfg.verification.default_profile:
-                spec["verify"].extend(cmd for cmd in cfg.verification.profiles[cfg.verification.default_profile] if cmd not in spec["verify"])
+            spec["verify"].extend(cmd for cmd in required if cmd not in spec["verify"])
         keys = store.add_tasks(run_id, run["project_id"], new_specs)
         c.execute("UPDATE runs SET state='ACTIVE' WHERE id=?", (run_id,))
         store.audit("user", "run.extend", f"{run_id} {list(keys)}")

@@ -1,0 +1,14 @@
+# Task queue
+
+| Priority | Task and completion evidence | Complexity / risk | Role |
+| --- | --- | --- | --- |
+| P0 | Exercise both installed CLIs with explicitly authorized real execution in a disposable Git project. Show verified checkpoint, named model or provider default, approval and merged result. Requires provider connectivity and writable provider runtime directories. | High / high | Lead |
+| P0 | Verify single ownership across CLI, TUI and daemon, including planning and review quotas, concurrent input, abrupt process death, and reconciliation of partially applied approvals. | High / high | Lead |
+| P0 | Complete per-run execution policy and host verification sandbox. Add pre-existing baseline comparisons, explicit acceptance evidence and safe rollback. | High / high | Lead |
+| P1 | Add incremental replanning and instructions that invalidate existing verification, reviewer batching and durable session handling. | High / high | Lead |
+| P1 | Adopt compatible SQLAlchemy/Alembic migrations, test WAL backup/restore, retention, legacy schema and concurrent startup. | High / high | Lead |
+| P1 | Finish confirmed quota/usage mapping and local budgets, plus model/category/project-level performance metrics. Test unavailable and unknown signals. | High / medium | Lead |
+| P1 | Connect CLI and TUI control paths to daemon, implement web project management and settings, and test secure WS session handling. | High / high | Lead |
+| P2 | Complete context inventory/import extraction, memory provenance and freshness, and native images. | Medium / medium | Worker with review |
+| P2 | Extend plugin examples, browser verifier, notification delivery, and workflow management UI. | Medium / medium | Worker |
+| P2 | Run frontend build/Vitest, Playwright, type checker, package installation and OS CI on supported hosts. Record actual results. | Medium / low | Worker |

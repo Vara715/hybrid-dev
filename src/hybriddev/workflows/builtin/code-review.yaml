@@ -1,0 +1,16 @@
+version: 1
+name: code-review
+description: Review code or a change set and report findings
+mode: planned
+inputs:
+  target: {default: "the current working changes", description: "What to review"}
+stages:
+  - id: review
+    title: Review {{target}}
+    description: "Review {{target}} for correctness, security, maintainability, error handling and test coverage. Write findings with file/line references to docs/REVIEW.md. Do not modify source files."
+    category: review
+    complexity: medium
+    role: reviewer
+    write_scope: ["docs/REVIEW.md"]
+completion_criteria:
+  - "findings are prioritised and reference concrete locations"

@@ -1,0 +1,24 @@
+version: 1
+name: test-generation
+description: Write and maintain tests
+mode: planned
+inputs:
+  target: {default: "untested modules", description: "Code to cover"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: gaps
+    title: Find coverage gaps in {{target}}
+    description: "Identify untested behaviour in {{target}} and list the test cases to add in docs/TEST_PLAN.md."
+    category: analysis
+    complexity: low
+    write_scope: ["docs/TEST_PLAN.md"]
+  - id: write
+    title: Write tests for {{target}}
+    description: "Implement the tests from docs/TEST_PLAN.md. Do not modify production code or weaken existing tests."
+    category: testing
+    complexity: low
+    depends_on: [gaps]
+    write_scope: ["tests/**", "test/**"]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "new tests pass"

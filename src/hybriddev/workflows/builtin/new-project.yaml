@@ -1,0 +1,41 @@
+version: 1
+name: new-project
+description: Create a complete project from a goal description
+mode: project
+inputs:
+  goal: {required: true, description: "What to build"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: architecture
+    title: Architecture and interfaces for {{goal}}
+    description: "Design the architecture, choose the stack and define module interfaces and a task breakdown for: {{goal}}. Write docs/ARCHITECTURE.md."
+    category: architecture
+    complexity: high
+    role: lead
+    write_scope: ["docs/**"]
+    approval_gate: true
+  - id: scaffold
+    title: Project scaffolding
+    description: "Create the project structure, tooling and CI config following docs/ARCHITECTURE.md."
+    category: scaffolding
+    complexity: low
+    depends_on: [architecture]
+    write_scope: ["**"]
+  - id: implement
+    title: Implement core features
+    description: "Implement the core functionality of: {{goal}}, following docs/ARCHITECTURE.md."
+    complexity: high
+    depends_on: [scaffold]
+    write_scope: ["src/**", "app/**", "lib/**"]
+    verify: ["{{test_command}}"]
+  - id: tests
+    title: Tests and documentation
+    description: "Add tests for the core features and write a README with run instructions."
+    category: testing
+    complexity: low
+    depends_on: [implement]
+    write_scope: ["tests/**", "test/**", "README.md", "docs/**"]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "{{goal}} builds and its tests pass"
+  - "README explains how to run it"

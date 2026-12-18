@@ -1,0 +1,15 @@
+version: 1
+name: documentation
+description: Improve documentation
+mode: planned
+inputs:
+  scope: {default: "the whole project", description: "What to document"}
+stages:
+  - id: docs
+    title: Document {{scope}}
+    description: "Write or improve documentation for {{scope}}: README, usage examples and API notes. Only change documentation files."
+    category: documentation
+    complexity: low
+    write_scope: ["docs/**", "README.md", "*.md"]
+completion_criteria:
+  - "documentation is accurate with respect to the code"

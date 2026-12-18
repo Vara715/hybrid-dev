@@ -1,0 +1,418 @@
+"""Authenticated local API (REST + WebSocket with replayable event sequence ids) + background scheduler."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import secrets
+import tempfile
+import time
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from hybriddev import __version__
+from hybriddev.config.settings import data_dir, load_config
+from hybriddev.core.models import Plan
+from hybriddev.core.plan import PlanError, parse_plan
+from hybriddev.core.proc import run_capture
+from hybriddev.core.service import (
+    add_instruction,
+    append_tasks,
+    pause_task,
+    plan_for_prompt,
+    reassign_task,
+    submit_plan,
+    unpause_task,
+)
+from hybriddev.orchestration.orchestrator import Orchestrator
+from hybriddev.providers.registry import Registry
+from hybriddev.storage.db import Store
+
+
+def load_token() -> str:
+    path = data_dir() / "api_token"
+    if not path.exists():
+        # Publish a complete, owner-only token atomically across competing startups.
+        fd, temporary = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as candidate:
+                candidate.write(secrets.token_urlsafe(32))
+            with contextlib.suppress(FileExistsError):
+                os.link(temporary, path)
+        finally:
+            os.unlink(temporary)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("HybridDev API token must be a regular file")
+    if os.name == "posix":
+        path.chmod(0o600)
+    token = path.read_text(encoding="ascii").strip()
+    if not token or any(c.isspace() for c in token):
+        raise ValueError("Invalid HybridDev API token file")
+    return token
+
+
+def _loopback_origin(origin: str) -> bool:
+    match = re.fullmatch(r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", origin, re.I | re.ASCII)
+    return bool(match and (match[1] is None or 0 < int(match[1]) <= 65535))
+
+
+class InstructionIn(BaseModel):
+    text: str
+
+
+class ReassignIn(BaseModel):
+    provider: str | None = None
+
+
+class WorkflowRunIn(BaseModel):
+    project_root: str
+    inputs: dict[str, str] = {}
+    trust_commands: bool = False
+
+
+class WorkflowImportIn(BaseModel):
+    yaml: str
+    confirm_commands: bool = False
+
+
+class RunIn(BaseModel):
+    project_root: str
+    prompt: str
+    plan: dict | None = None
+    profile: Literal["balanced", "quality-first", "speed-first", "quota-saving", "manual"] | None = None
+    attachments: list[str] = []          # paths INSIDE project_root only
+    allow_sensitive: bool = False
+
+
+def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator | None = None, run_scheduler: bool = True) -> FastAPI:
+    store = store or Store(data_dir() / "hybriddev.db")
+    cfg = cfg or load_config()
+    orch = orchestrator or Orchestrator(store, cfg, Registry(cfg))
+    token = load_token()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if run_scheduler:
+            await orch.start()
+        else:
+            orch.caps = await orch.registry.discover_all()
+        async def loop():
+            while True:
+                store.meta_set("daemon_heartbeat", str(time.time()))
+                try:
+                    await orch.tick()
+                except Exception as e:  # keep the daemon alive; record the problem
+                    store.emit("daemon.error", None, None, {"error": repr(e)})
+                await asyncio.sleep(0.5)
+        t = asyncio.create_task(loop()) if run_scheduler else None
+        try:
+            yield
+        finally:
+            if t:
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+            await orch.shutdown()
+
+    app = FastAPI(title="HybridDev", version=__version__, lifespan=lifespan)
+
+    def auth(authorization: str | None = Header(default=None)) -> None:
+        scheme, _, credential = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not credential.isascii() or not secrets.compare_digest(credential, token):
+            raise HTTPException(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+
+    def check_commands(plan):
+        commands = [cmd for task in plan.tasks for cmd in task.verify]
+        if not cfg.verification.allows_remote_commands(commands):
+            raise HTTPException(403, {"error": "remote runs may execute only argv registered in global verification.profiles"})
+
+    @app.get("/api/v1/health")
+    def health():
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/api/v1/runs", dependencies=[Depends(auth)])
+    def runs(limit: int = Query(50, le=200), offset: int = 0):
+        return [dict(r) for r in store.q("SELECT * FROM runs ORDER BY created_at DESC LIMIT ? OFFSET ?", (limit, offset))]
+
+    @app.post("/api/v1/runs", dependencies=[Depends(auth)], status_code=201)
+    def create_run(body: RunIn):
+        root = Path(body.project_root)
+        if not root.is_dir():
+            raise HTTPException(422, {"error": "project_root is not a directory"})
+        try:
+            plan = parse_plan(body.plan) if body.plan else plan_for_prompt(body.prompt)
+        except PlanError as e:
+            raise HTTPException(422, {"error": str(e)})
+        check_commands(plan)
+        from hybriddev.ingest.documents import IngestError, ingest
+        docs = []
+        try:
+            for a in body.attachments:  # API callers may only attach files within the project (path-traversal guard)
+                docs.append(ingest(root / a, cfg.ingest.max_file_mb, cfg.ingest.max_text_chars, root=root))
+        except IngestError as e:
+            raise HTTPException(422, {"error": str(e)})
+        flagged = [d.meta.get("name") for d in docs if d.sensitive]
+        if flagged and not body.allow_sensitive:
+            raise HTTPException(409, {"error": "attachments look sensitive; set allow_sensitive=true to send them to providers", "files": flagged})
+        rid = submit_plan(store, cfg, root, body.prompt, plan, body.profile, tuple(docs))
+        return {"run_id": rid}
+
+    @app.post("/api/v1/runs/{run_id}/tasks", dependencies=[Depends(auth)], status_code=201)
+    def extend_run(run_id: str, plan: Plan):
+        check_commands(plan)
+        try:
+            return {"tasks": append_tasks(store, run_id, plan.tasks, cfg)}
+        except KeyError:
+            raise HTTPException(404, {"error": "unknown run"})
+        except PlanError as exc:
+            raise HTTPException(422, {"error": str(exc)})
+
+    @app.get("/api/v1/documents", dependencies=[Depends(auth)])
+    def documents(run_id: str | None = None):
+        return [{k: r[k] for k in ("id", "run_id", "kind", "size", "sensitive", "source", "created_at")}
+                for r in store.q("SELECT * FROM documents" + (" WHERE run_id=?" if run_id else "") + " ORDER BY created_at DESC", (run_id,) if run_id else ())]
+
+    @app.get("/api/v1/tasks", dependencies=[Depends(auth)])
+    def tasks(run_id: str | None = None, state: str | None = None, limit: int = Query(100, le=500), offset: int = 0):
+        sql, args = "SELECT id,key,run_id,state,assigned_provider,attempts,branch,result FROM tasks WHERE 1=1", []
+        if run_id:
+            sql += " AND run_id=?"
+            args.append(run_id)
+        if state:
+            sql += " AND state=?"
+            args.append(state)
+        return [dict(r) for r in store.q(sql + " ORDER BY run_id, seq LIMIT ? OFFSET ?", (*args, limit, offset))]
+
+    @app.get("/api/v1/tasks/{task_id}/routing", dependencies=[Depends(auth)])
+    def routing(task_id: str):
+        return [{"provider": r["provider"], "score": r["score"], "explanation": json.loads(r["explanation"])}
+                for r in store.q("SELECT * FROM routing_decisions WHERE task_id=? ORDER BY id", (task_id,))]
+
+    @app.get("/api/v1/providers", dependencies=[Depends(auth)])
+    def providers():
+        return {k: v.model_dump() for k, v in orch.caps.items()}
+
+    @app.get("/api/v1/models", dependencies=[Depends(auth)])
+    def models():
+        return {name: {"discovered": caps.models, "configured": cfg.providers[name].preferred_model}
+                for name, caps in orch.caps.items()}
+
+    @app.get("/api/v1/quota", dependencies=[Depends(auth)])
+    def quota():
+        return {"confirmed_by_provider": None, "local": orch.quota.snapshot(), "budgets": orch.quota.budgets(cfg)}
+
+    @app.get("/api/v1/notifications", dependencies=[Depends(auth)])
+    def notifications(unread: bool = False, limit: int = Query(50, le=200)):
+        return [dict(r) for r in store.q("SELECT * FROM notifications" + (" WHERE read=0" if unread else "") + " ORDER BY id DESC LIMIT ?", (limit,))]
+
+    @app.post("/api/v1/notifications/read", dependencies=[Depends(auth)])
+    def notifications_read():
+        with store.tx() as c:
+            c.execute("UPDATE notifications SET read=1")
+        return {"ok": True}
+
+    @app.post("/api/v1/quota/{provider}/reset", dependencies=[Depends(auth)])
+    def quota_reset(provider: str):
+        if provider not in cfg.providers:
+            raise HTTPException(404, {"error": "unknown provider"})
+        orch.quota.request_reset(provider)
+        return {"ok": True}
+
+    @app.get("/api/v1/approvals", dependencies=[Depends(auth)])
+    def approvals(status: str | None = None):
+        return [dict(r) for r in store.q("SELECT * FROM approvals" + (" WHERE status=?" if status else "") + " ORDER BY created_at DESC", (status,) if status else ())]
+
+    @app.post("/api/v1/approvals/{approval_id}/{decision}", dependencies=[Depends(auth)])
+    def decide(approval_id: str, decision: str):
+        if decision not in ("approve", "reject"):
+            raise HTTPException(404)
+        try:
+            store.decide_approval(approval_id, decision == "approve", "api-user")
+        except KeyError:
+            raise HTTPException(404, {"error": "no such approval"})
+        except ValueError as e:
+            raise HTTPException(409, {"error": str(e)})
+        return {"ok": True}
+
+    @app.post("/api/v1/tasks/{task_id}/cancel", dependencies=[Depends(auth)])
+    async def cancel(task_id: str):
+        await orch.cancel_task(task_id)
+        return {"ok": True}
+
+    @app.get("/api/v1/events", dependencies=[Depends(auth)])
+    def events(after: int = 0, run_id: str | None = None, limit: int = Query(200, le=1000)):
+        return store.events_after(after, run_id, limit)
+
+    @app.get("/api/v1/projects", dependencies=[Depends(auth)])
+    def projects():
+        return [dict(r) for r in store.q("SELECT * FROM projects ORDER BY name")]
+
+    @app.get("/api/v1/overview", dependencies=[Depends(auth)])
+    def overview():
+        states = {r["state"]: r["n"] for r in store.q("SELECT state, COUNT(*) n FROM tasks GROUP BY state")}
+        pending = store.one("SELECT COUNT(*) n FROM approvals WHERE status='PENDING'")["n"]
+        hb = store.meta_get("daemon_heartbeat")
+        return {"task_states": states, "pending_approvals": pending, "unread_notifications": store.one("SELECT COUNT(*) n FROM notifications WHERE read=0")["n"], "projects": store.one("SELECT COUNT(*) n FROM projects")["n"],
+                "runs": store.one("SELECT COUNT(*) n FROM runs")["n"], "scheduler_alive": bool(hb and time.time() - float(hb) < 15),
+                "version": __version__}
+
+    @app.get("/api/v1/tasks/{task_id}", dependencies=[Depends(auth)])
+    def task_detail(task_id: str):
+        try:
+            t = store.task(task_id)
+        except KeyError:
+            raise HTTPException(404, {"error": "no such task"})
+        return {"task": {**dict(t), "spec": json.loads(t["spec"])},
+                "deps": [store.task(d)["key"] for d in store.deps(task_id)],
+                "transitions": [dict(r) for r in store.q("SELECT from_state,to_state,reason,ts FROM transitions WHERE task_id=? ORDER BY id", (task_id,))],
+                "verification": [{**dict(r), "command": json.loads(r["command"])} for r in store.q("SELECT * FROM verification_results WHERE task_id=? ORDER BY id", (task_id,))],
+                "baseline": [dict(r) for r in store.q("SELECT * FROM verification_baselines WHERE task_id=?", (task_id,))],
+                "attempts": [dict(r) for r in store.q("SELECT * FROM attempts WHERE task_id=? ORDER BY id", (task_id,))],
+                "reviews": [{"attempt": r["attempt"], "provider": r["provider"], "verdict": r["verdict"], **json.loads(r["findings"] or "{}"), "ts": r["ts"]}
+                            for r in store.q("SELECT * FROM reviews WHERE task_id=? ORDER BY id", (task_id,))],
+                "routing": routing(task_id)}
+
+    @app.post("/api/v1/tasks/{task_id}/pause", dependencies=[Depends(auth)])
+    def pause(task_id: str):
+        return {"message": pause_task(store, task_id)}
+
+    @app.post("/api/v1/tasks/{task_id}/unpause", dependencies=[Depends(auth)])
+    def unpause(task_id: str):
+        return {"message": unpause_task(store, task_id)}
+
+    @app.post("/api/v1/tasks/{task_id}/reassign", dependencies=[Depends(auth)])
+    def reassign(task_id: str, body: ReassignIn):
+        if body.provider is not None and body.provider not in cfg.providers:
+            raise HTTPException(422, {"error": "unknown provider"})
+        return {"message": reassign_task(store, task_id, body.provider)}
+
+    @app.post("/api/v1/tasks/{task_id}/instruction", dependencies=[Depends(auth)])
+    def instruction(task_id: str, body: InstructionIn):
+        return {"message": add_instruction(store, task_id, body.text[:4000])}
+
+    @app.get("/api/v1/tasks/{task_id}/diff", dependencies=[Depends(auth)])
+    async def diff(task_id: str):
+        t = store.task(task_id)
+        if not t["branch"]:
+            return {"diff": "", "note": "task has no git branch (in-place or not started)"}
+        root = store.one("SELECT root FROM projects WHERE id=?", (t["project_id"],))["root"]
+        rc, out, err = await run_capture(["git", "diff", f"{t['base_commit']}..{t['branch']}"], cwd=Path(root))
+        return {"diff": out[:200_000], "note": err if rc else ""}
+
+    @app.get("/api/v1/analytics", dependencies=[Depends(auth)])
+    def analytics():
+        return {"provider_stats": [dict(r) for r in store.q("SELECT * FROM provider_stats")],
+                "attempts": [dict(r) for r in store.q("SELECT provider, outcome, COUNT(*) n FROM attempts GROUP BY provider, outcome")],
+                "note": "estimates derived from locally observed, verified outcomes only"}
+
+    @app.get("/api/v1/memory", dependencies=[Depends(auth)])
+    def memory():
+        return [dict(r) for r in store.q("SELECT * FROM memory_entries ORDER BY created_at DESC")]
+
+    @app.delete("/api/v1/memory/{entry_id}", dependencies=[Depends(auth)])
+    def memory_delete(entry_id: str):
+        with store.tx() as c:
+            c.execute("DELETE FROM memory_entries WHERE id=?", (entry_id,))
+        store.audit("api-user", "memory.delete", entry_id)
+        return {"ok": True}
+
+    @app.get("/api/v1/workflows", dependencies=[Depends(auth)])
+    def workflows(project_root: str | None = None):
+        from hybriddev.workflows.engine import list_workflows
+        return list_workflows(Path(project_root) if project_root else None)
+
+    @app.post("/api/v1/workflows/import", dependencies=[Depends(auth)])
+    def workflow_import(body: WorkflowImportIn):
+        from hybriddev.workflows.engine import WorkflowError, commands_in, import_workflow, parse_workflow
+        try:
+            cmds = commands_in(parse_workflow(body.yaml))
+        except WorkflowError as e:
+            raise HTTPException(422, {"error": str(e)})
+        if cmds and not body.confirm_commands:
+            return {"imported": False, "needs_confirmation": True, "commands": cmds}
+        wf = import_workflow(body.yaml)
+        store.audit("api-user", "workflow.import", wf.name)
+        return {"imported": True, "name": wf.name, "commands": cmds}
+
+    @app.post("/api/v1/workflows/{name}/run", dependencies=[Depends(auth)], status_code=201)
+    def workflow_run(name: str, body: WorkflowRunIn):
+        from hybriddev.workflows.engine import WorkflowError, commands_in, instantiate, load_workflow
+        root = Path(body.project_root)
+        if not root.is_dir():
+            raise HTTPException(422, {"error": "project_root is not a directory"})
+        try:
+            wf, origin = load_workflow(name, root)
+            cmds = commands_in(wf, body.inputs)
+            if cmds and origin in ("file", "project") and not body.trust_commands:
+                raise HTTPException(409, {"error": f"workflow comes from an untrusted {origin} and runs commands", "commands": cmds})
+            plan = instantiate(wf, body.inputs)
+        except WorkflowError as e:
+            raise HTTPException(422, {"error": str(e)})
+        check_commands(plan)
+        return {"run_id": submit_plan(store, cfg, root, f"workflow:{name}", plan)}
+
+    @app.get("/api/v1/plugins", dependencies=[Depends(auth)])
+    def plugins():
+        from hybriddev.plugins import loader
+        return {"plugins": loader.listing(), "errors": loader.ERRORS[-20:],
+                "note": "plugins are trusted in-process code; manage them with `hybrid plugin install/remove`"}
+
+    @app.get("/api/v1/settings", dependencies=[Depends(auth)])
+    def settings():
+        return cfg.model_dump()  # read-only view; edit config files (changes are validated at load)
+
+    @app.websocket("/api/v1/ws")
+    async def ws(sock: WebSocket, after: int = 0, run_id: str | None = None):
+        origin = sock.headers.get("origin")
+        if origin is not None and not _loopback_origin(origin):
+            await sock.close(code=4403)
+            return
+        if "token" in sock.query_params:
+            await sock.close(code=4401)
+            return
+        await sock.accept()
+        cursor = after  # reconnecting clients pass their last seen seq and get missed events replayed
+        try:
+            # A browser cannot set Authorization on a WebSocket upgrade. Authenticate
+            # the first frame before reading any events. URLs and access logs stay token-free.
+            hello = await asyncio.wait_for(sock.receive(), timeout=5)
+            if hello["type"] == "websocket.disconnect":
+                return
+            credential = hello.get("text") or ""
+            if len(credential) != len(token) or not credential.isascii() or not secrets.compare_digest(credential, token):
+                await sock.close(code=4401)
+                return
+            await sock.send_json({"authenticated": True})
+            while True:
+                for e in store.events_after(cursor, run_id):
+                    await sock.send_json(e)
+                    cursor = e["seq"]
+                try:
+                    message = await asyncio.wait_for(sock.receive(), timeout=0.3)
+                except TimeoutError:
+                    continue
+                if message["type"] != "websocket.disconnect":
+                    await sock.close(code=1008)
+                return
+        except TimeoutError:
+            await sock.close(code=4401)
+        except WebSocketDisconnect:
+            return
+
+    app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+                       allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
+    web = Path(__file__).resolve().parent.parent / "web"
+    if (web / "index.html").exists():
+        app.mount("/assets", StaticFiles(directory=web / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def index():
+            return FileResponse(web / "index.html")
+    return app

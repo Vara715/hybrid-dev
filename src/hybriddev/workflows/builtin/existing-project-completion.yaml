@@ -1,0 +1,31 @@
+version: 1
+name: existing-project-completion
+description: Finish a partially implemented project
+mode: project
+inputs:
+  goal: {required: true, description: "What is missing or should be completed"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: survey
+    title: Survey the repository
+    description: "Read the repository, list what is implemented, partial and missing relative to: {{goal}}. Write docs/STATUS.md. Do not change source files."
+    category: analysis
+    complexity: medium
+    role: lead
+    write_scope: ["docs/**"]
+  - id: complete
+    title: Complete the missing parts
+    description: "Implement what docs/STATUS.md lists as missing for: {{goal}}. Keep existing behaviour and conventions."
+    complexity: high
+    depends_on: [survey]
+    verify: ["{{test_command}}"]
+  - id: harden
+    title: Tests and cleanup
+    description: "Add tests for the newly completed parts and fix issues found."
+    category: testing
+    complexity: low
+    depends_on: [complete]
+    write_scope: ["tests/**", "test/**"]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "everything in {{goal}} is implemented and verified"

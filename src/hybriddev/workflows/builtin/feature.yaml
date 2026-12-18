@@ -1,0 +1,31 @@
+version: 1
+name: feature
+description: Implement a feature with tests
+mode: planned
+inputs:
+  feature: {required: true, description: "Feature to implement"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: design
+    title: Design {{feature}}
+    description: "Inspect the relevant code and write a short design note (docs/design-notes.md) for: {{feature}}. List files to change and interfaces."
+    category: architecture
+    complexity: medium
+    role: lead
+    write_scope: ["docs/**"]
+  - id: implement
+    title: Implement {{feature}}
+    description: "Implement: {{feature}}, following the design note. Keep unrelated code unchanged."
+    complexity: medium
+    depends_on: [design]
+    verify: ["{{test_command}}"]
+  - id: tests
+    title: Tests for {{feature}}
+    description: "Add unit tests covering {{feature}} including error cases."
+    category: testing
+    complexity: low
+    depends_on: [implement]
+    write_scope: ["tests/**", "test/**"]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "{{feature}} works and is covered by tests"

@@ -1,0 +1,24 @@
+version: 1
+name: refactoring
+description: Behaviour-preserving refactor
+mode: planned
+inputs:
+  goal: {required: true, description: "Refactoring goal"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: baseline
+    title: Baseline before refactoring
+    description: "Run the existing checks and record results in docs/REFACTOR_BASELINE.md. Do not change code."
+    category: analysis
+    complexity: low
+    write_scope: ["docs/**"]
+    verify: ["{{test_command}}"]
+  - id: refactor
+    title: Refactor - {{goal}}
+    description: "Refactor to achieve: {{goal}}. Behaviour must not change; do not edit or remove tests."
+    category: refactoring
+    complexity: medium
+    depends_on: [baseline]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "tests that passed before still pass"

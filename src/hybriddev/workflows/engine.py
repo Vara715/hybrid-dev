@@ -1,0 +1,189 @@
+"""Declarative workflows: validated YAML -> strict Plan. Workflows are DATA, never code:
+placeholders are plain {{name}} substitutions (no expressions, no attribute access, no eval)."""
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from hybriddev.config.settings import data_dir
+from hybriddev.core.models import Plan
+from hybriddev.core.plan import PlanError, parse_plan
+
+BUILTIN_DIR = Path(__file__).parent / "builtin"
+PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+class WorkflowError(ValueError):
+    pass
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class InputDef(Strict):
+    description: str = ""
+    required: bool = False
+    default: str | None = None
+    type: Literal["string", "command"] = "string"  # "command" is split into an argv array (never a shell string)
+
+
+class Stage(Strict):
+    id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+    title: str
+    description: str
+    category: str = "implementation"
+    complexity: Literal["low", "medium", "high"] = "medium"
+    risk: Literal["low", "medium", "high"] = "low"
+    role: Literal["lead", "worker", "reviewer"] | None = None
+    depends_on: list[str] = []
+    files: list[str] = []
+    write_scope: list[str] = ["**"]
+    acceptance: list[str] = []
+    verify: list[list[str] | str] = []   # argv arrays, or a single "{{input}}" naming a command-type input
+    preferred_provider: str | None = None
+    approval_gate: bool = False
+    review: Literal["auto", "required"] = "auto"
+    max_attempts: int | None = Field(None, ge=1, le=10)
+
+
+class Workflow(Strict):
+    version: Literal[1] = 1
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    description: str = ""
+    mode: Literal["planned", "project"] = "planned"
+    inputs: dict[str, InputDef] = {}
+    stages: list[Stage] = Field(min_length=1)
+    completion_criteria: list[str] = []
+
+
+def parse_workflow(text: str) -> Workflow:
+    try:
+        data = yaml.safe_load(text)  # safe_load: no arbitrary object construction
+        wf = Workflow.model_validate(data)
+    except (yaml.YAMLError, ValidationError) as e:
+        raise WorkflowError(f"invalid workflow: {e}") from e
+    ids = {s.id for s in wf.stages}
+    if len(ids) != len(wf.stages):
+        raise WorkflowError("duplicate stage ids")
+    used = set()
+    for s in wf.stages:
+        for d in s.depends_on:
+            if d not in ids:
+                raise WorkflowError(f"stage {s.id!r} depends on unknown stage {d!r}")
+        for field in (s.title, s.description, *s.acceptance, *s.files, *s.write_scope, *wf.completion_criteria):
+            used |= set(PLACEHOLDER.findall(field))
+        for v in s.verify:
+            if isinstance(v, str):
+                m = PLACEHOLDER.fullmatch(v.strip())
+                if not m or wf.inputs.get(m.group(1), InputDef()).type != "command":
+                    raise WorkflowError(f"stage {s.id!r}: a string verify entry must be a single {{{{command_input}}}} placeholder")
+                used.add(m.group(1))
+            else:
+                for a in v:
+                    used |= set(PLACEHOLDER.findall(a))
+    for name in used - set(wf.inputs):
+        raise WorkflowError(f"placeholder {{{{{name}}}}} is not a declared input")
+    instantiate(wf, {k: (i.default or "x") for k, i in wf.inputs.items() if i.type == "string"} |
+                {k: "" for k, i in wf.inputs.items() if i.type == "command"})  # dry run: DAG + schema validity
+    return wf
+
+
+def _sub(text: str, values: dict[str, str]) -> str:
+    return PLACEHOLDER.sub(lambda m: values[m.group(1)], text)
+
+
+def instantiate(wf: Workflow, provided: dict[str, str]) -> Plan:
+    values: dict[str, str] = {}
+    for name, d in wf.inputs.items():
+        v = provided.get(name, d.default)
+        if v is None:
+            if d.required:
+                raise WorkflowError(f"missing required input {name!r}")
+            v = ""
+        values[name] = v
+    unknown = set(provided) - set(wf.inputs)
+    if unknown:
+        raise WorkflowError(f"unknown inputs: {sorted(unknown)}")
+    dependents = {d for s in wf.stages for d in s.depends_on}
+    tasks = []
+    for s in wf.stages:
+        verify: list[list[str]] = []
+        for v in s.verify:
+            if isinstance(v, str):
+                cmd = values[PLACEHOLDER.fullmatch(v.strip()).group(1)]  # type: ignore[union-attr]
+                if cmd.strip():
+                    verify.append(shlex.split(cmd, posix=True))
+            else:
+                verify.append([_sub(a, values) for a in v])
+        acceptance = [_sub(a, values) for a in s.acceptance]
+        if s.id not in dependents:  # terminal stages carry the workflow-level completion criteria
+            acceptance += [_sub(c, values) for c in wf.completion_criteria]
+        tasks.append({
+            "id": s.id, "title": _sub(s.title, values), "description": _sub(s.description, values), "category": s.category,
+            "complexity": s.complexity, "risk": s.risk, "role": s.role, "dependencies": s.depends_on,
+            "files": [_sub(f, values) for f in s.files], "write_scope": [_sub(w, values) for w in s.write_scope],
+            "acceptance": acceptance, "verify": verify, "preferred_provider": s.preferred_provider,
+            "requires_approval": s.approval_gate, "review": s.review, "max_attempts": s.max_attempts})
+    try:
+        return parse_plan({"mode": wf.mode, "tasks": tasks})
+    except PlanError as e:
+        raise WorkflowError(str(e)) from e
+
+
+def commands_in(wf: Workflow, inputs: dict[str, str] | None = None) -> list[list[str]]:
+    """Every command this workflow would execute - shown to the user before trusting a third-party workflow."""
+    vals = {k: (inputs or {}).get(k, i.default if i.default is not None else ("x" if i.type == "string" else ""))
+            for k, i in wf.inputs.items()}
+    return [c for t in instantiate(wf, vals).tasks for c in t.verify]
+
+
+# ---------- discovery ----------
+def user_dir() -> Path:
+    d = data_dir() / "workflows"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def search_paths(project_root: Path | None) -> list[tuple[str, Path]]:
+    paths = []
+    if project_root:
+        paths.append(("project", project_root / ".hybriddev" / "workflows"))
+    paths += [("user", user_dir()), ("builtin", BUILTIN_DIR)]
+    return paths
+
+
+def list_workflows(project_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for origin, d in reversed(search_paths(project_root)):  # more specific origins override
+        if d.is_dir():
+            for f in sorted(d.glob("*.y*ml")):
+                try:
+                    wf = parse_workflow(f.read_text(encoding="utf-8"))
+                    found[wf.name] = {"origin": origin, "path": str(f), "description": wf.description, "inputs": {k: v.model_dump() for k, v in wf.inputs.items()},
+                                      "stages": len(wf.stages)}
+                except WorkflowError as e:
+                    found[f.stem] = {"origin": origin, "path": str(f), "error": str(e)}
+    return found
+
+
+def load_workflow(name_or_path: str, project_root: Path | None = None) -> tuple[Workflow, str]:
+    """Returns (workflow, origin). origin is builtin|user|project|file (file = untrusted ad-hoc path)."""
+    p = Path(name_or_path)
+    if p.suffix in (".yaml", ".yml") and p.exists():
+        return parse_workflow(p.read_text(encoding="utf-8")), "file"
+    info = list_workflows(project_root).get(name_or_path)
+    if not info or "error" in info:
+        raise WorkflowError(f"unknown workflow {name_or_path!r}" if not info else info["error"])
+    return parse_workflow(Path(info["path"]).read_text(encoding="utf-8")), info["origin"]
+
+
+def import_workflow(text: str) -> Workflow:
+    wf = parse_workflow(text)
+    (user_dir() / f"{wf.name}.yaml").write_text(text, encoding="utf-8")
+    return wf

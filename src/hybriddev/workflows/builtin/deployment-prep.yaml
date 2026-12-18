@@ -1,0 +1,19 @@
+version: 1
+name: deployment-prep
+description: Prepare (never perform) deployment configuration
+mode: planned
+inputs:
+  target: {default: "a container", description: "Deployment target"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: prepare
+    title: Deployment configuration for {{target}}
+    description: "Prepare deployment files for {{target}} (Dockerfile, compose or CI config, env var documentation). Do NOT deploy, push or contact external systems."
+    category: devops
+    complexity: medium
+    risk: high
+    write_scope: ["Dockerfile", "docker-compose*.yml", ".github/**", "deploy/**", "docs/**"]
+    approval_gate: true
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "configuration is reviewed by a human before any deployment"

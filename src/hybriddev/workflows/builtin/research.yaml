@@ -1,0 +1,16 @@
+version: 1
+name: research
+description: Research a technical question (no code changes)
+mode: planned
+inputs:
+  topic: {required: true, description: "Question to research"}
+stages:
+  - id: research
+    title: Research {{topic}}
+    description: "Research: {{topic}}. Compare realistic options with trade-offs, cite sources you used, and write docs/RESEARCH.md. Do not change code."
+    category: research
+    complexity: medium
+    role: lead
+    write_scope: ["docs/RESEARCH.md"]
+completion_criteria:
+  - "options are compared with sources"

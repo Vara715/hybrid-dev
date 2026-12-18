@@ -1,0 +1,16 @@
+version: 1
+name: repo-analysis
+description: Understand an unfamiliar repository (read-only)
+mode: planned
+inputs:
+  question: {default: "Give an overview of this codebase", description: "What you want to know"}
+stages:
+  - id: analyze
+    title: Analyze the repository
+    description: "Answer this about the repository without modifying source files: {{question}}. Write the findings to docs/ANALYSIS.md (modules, entry points, data flow, risks)."
+    category: analysis
+    complexity: medium
+    role: lead
+    write_scope: ["docs/ANALYSIS.md"]
+completion_criteria:
+  - "docs/ANALYSIS.md answers the question"

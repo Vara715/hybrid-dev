@@ -1,0 +1,195 @@
+"""Layered, validated configuration: defaults < global < project < run overrides < CLI."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import platformdirs
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProviderCfg(Strict):
+    enabled: bool = True
+    executable: str
+    preferred_model: str | None = None
+    reasoning_effort: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,32}$")
+    max_calls_24h: int | None = Field(None, ge=0)
+    max_concurrency: int = Field(1, ge=1, le=16)
+    roles: list[Literal["lead", "worker", "reviewer"]] = ["worker"]
+    quota_cost: float = Field(1.0, ge=0, le=2)  # relative scarcity; used by quota-saving routing
+
+
+class Optimization(Strict):
+    profile: Literal["balanced", "quality-first", "speed-first", "quota-saving", "manual"] = "balanced"
+    learning_enabled: bool = True
+
+
+class Routing(Strict):
+    preferred_lead: str = "codex"
+    preferred_worker: str = "antigravity"
+    automatic_fallback: bool = True
+    allow_critical_downgrade: bool = False
+
+
+class Execution(Strict):
+    max_active_projects: int = Field(3, ge=1, le=32)
+    max_parallel_tasks: int = Field(3, ge=1, le=32)
+    max_attempts: int = Field(2, ge=1, le=10)
+    auto_resume: bool = False
+    lease_seconds: int = Field(60, ge=5)
+    task_timeout_seconds: int = Field(1800, ge=1)
+    verify_timeout_seconds: int = Field(300, ge=1)
+
+
+class Budget(Strict):
+    additional_paid_usage: bool = False
+
+
+class Security(Strict):
+    approve_remote_push: bool = True
+    approve_merge: bool = True
+    approve_system_install: bool = True
+    approve_external_deployment: bool = True
+
+
+class Review(Strict):
+    enabled: bool = True
+    min_risk: Literal["medium", "high"] = "medium"   # tasks at or above this risk get an agent review (low = deterministic checks only)
+
+
+class Verification(Strict):
+    baseline: bool = False
+    profiles: dict[str, list[list[str]]] = {}
+    default_profile: str | None = None
+
+    @model_validator(mode="after")
+    def validate_commands(self):
+        if self.default_profile is not None and self.default_profile not in self.profiles:
+            raise ValueError("verification.default_profile must name a configured profile")
+        for name, commands in self.profiles.items():
+            if not name or not commands or any(not cmd or not cmd[0] or any("\0" in arg for arg in cmd) for cmd in commands):
+                raise ValueError("verification profiles require a name and nonempty argv commands")
+        return self
+
+    def allows_remote_commands(self, commands: list[list[str]]) -> bool:
+        allowed = {tuple(argv) for profile in self.profiles.values() for argv in profile}
+        return all(tuple(argv) in allowed for argv in commands)
+
+
+class Ingest(Strict):
+    max_file_mb: int = Field(20, ge=1, le=500)
+    max_text_chars: int = Field(200_000, ge=1000)
+
+
+class Notifications(Strict):
+    desktop: bool = False                  # best-effort OS notifications (Linux notify-send / macOS osascript); title only
+    dedupe_window_seconds: int = Field(600, ge=0)
+    external_include_details: bool = False  # plugin notifiers receive only generic titles unless you enable this
+
+
+class Server(Strict):
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
+def _default_providers() -> dict[str, ProviderCfg]:
+    return {
+        "codex": ProviderCfg(executable="codex", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=1.0),
+        "antigravity": ProviderCfg(executable="agy", roles=["worker"], max_concurrency=2, quota_cost=0.5),
+        "mock": ProviderCfg(enabled=False, executable="mock", roles=["lead", "worker", "reviewer"], max_concurrency=4, quota_cost=0.0),
+    }
+
+
+class Config(Strict):
+    version: int = 1
+    optimization: Optimization = Optimization()
+    providers: dict[str, ProviderCfg] = Field(default_factory=_default_providers)
+    routing: Routing = Routing()
+    execution: Execution = Execution()
+    budget: Budget = Budget()
+    security: Security = Security()
+    review: Review = Review()
+    ingest: Ingest = Ingest()
+    verification: Verification = Verification()
+    notifications: Notifications = Notifications()
+    server: Server = Server()
+
+
+class ConfigError(Exception):
+    pass
+
+
+def data_dir() -> Path:
+    home = os.environ.get("HYBRIDDEV_HOME")
+    p = Path(home) if home else Path(platformdirs.user_data_dir("hybriddev"))
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def global_config_path() -> Path:
+    home = os.environ.get("HYBRIDDEV_HOME")
+    base = Path(home) if home else Path(platformdirs.user_config_dir("hybriddev"))
+    return base / "config.yaml"
+
+
+def _merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _read(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{path}: invalid YAML: {e}") from e
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: top level must be a mapping")
+    return data
+
+
+def load_config(project_root: Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
+    raw = Config().model_dump()
+    layers = [_read(global_config_path())]
+    if project_root:
+        local = _read(project_root / ".hybriddev" / "config.yaml")
+        global_cfg = _merge(raw, layers[0])
+        # Executables and host security settings must originate from user-owned configuration.
+        for key in ("security", "budget", "server"):
+            if key in local and local[key] != global_cfg[key]:
+                raise ConfigError(f"configure {key} in the global config: {global_config_path()}")
+        verification = local.get("verification")
+        if isinstance(verification, dict) and "profiles" in verification:
+            raise ConfigError(f"define verification commands in {global_config_path()}")
+        providers = local.get("providers", {})
+        if isinstance(providers, dict):
+            for name, value in providers.items():
+                if isinstance(value, dict):
+                    trusted_provider = global_cfg["providers"].get(name, {})
+                    for field in ("max_concurrency", "max_calls_24h"):
+                        maximum = trusted_provider.get(field)
+                        if maximum is not None and field in value:
+                            local_value = value[field]
+                            if not isinstance(local_value, int) or local_value > maximum:
+                                raise ConfigError(f"project {name}.{field} exceeds global limit {maximum}")
+                if isinstance(value, dict) and "executable" in value:
+                    trusted = global_cfg["providers"].get(name, {}).get("executable")
+                    if value["executable"] != trusted:
+                        raise ConfigError(f"configure the executable for {name} in {global_config_path()}")
+        layers.append(local)
+    layers.append(overrides or {})
+    for layer in layers:
+        raw = _merge(raw, layer)
+    try:
+        return Config.model_validate(raw)
+    except ValidationError as e:
+        raise ConfigError(str(e)) from e

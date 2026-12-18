@@ -1,0 +1,649 @@
+"""Dependency-aware, quota-aware async scheduler and task executor."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+from hybriddev.analytics import stats
+from hybriddev.config.settings import Config
+from hybriddev.context.indexer import build_context, index_project
+from hybriddev.core.models import TERMINAL, TaskState
+from hybriddev.orchestration.ownership import SchedulerLock, provider_slot
+from hybriddev.orchestration.router import Router
+from hybriddev.providers.base import EventKind, ExecutionRequest
+from hybriddev.providers.registry import Registry
+from hybriddev.quota.manager import QuotaManager
+from hybriddev.security.policy import Policy, in_scope, is_sensitive_file, redact, scopes_overlap
+from hybriddev.storage.db import Store
+from hybriddev.verification.runner import VerifyResult, establish_baseline, run_verification
+from hybriddev.workspace import manager as wsm
+
+S = TaskState
+
+
+class Orchestrator:
+    def __init__(self, store: Store, cfg: Config, registry: Registry, quota: QuotaManager | None = None):
+        self.store, self.cfg, self.registry = store, cfg, registry
+        self.quota = quota or QuotaManager(store)
+        self.router = Router(cfg, store, self.quota)
+        self.policy = Policy(cfg)
+        self.owner = f"orch-{os.getpid()}"
+        self._running: dict[str, asyncio.Task] = {}      # task id -> asyncio task
+        self._provider_of: dict[str, str] = {}
+        self._cancel_requested: set[str] = set()
+        self.caps: dict = {}
+        self._cooling: set[str] = set()
+        self._scheduler_lock = SchedulerLock(store.path)
+        self._tick_mutex = asyncio.Lock()
+
+    # ---------- lifecycle ----------
+    async def start(self) -> None:
+        self.caps = await self.registry.discover_all()
+        self.quota.sync()
+        if self._scheduler_lock.acquire():
+            try:
+                self.recover()
+            finally:
+                if not self._running:
+                    self._scheduler_lock.release()
+
+    def recover(self) -> list[str]:
+        """After a crash: anything ASSIGNED/RUNNING/VERIFYING with no live executor becomes INTERRUPTED.
+        We NEVER auto-replay: side effects must be reconciled first (see resume_task)."""
+        out = []
+        for r in self.store.q("SELECT id,state FROM tasks WHERE state IN ('ASSIGNED','RUNNING','VERIFYING','REVIEWING')"):
+            if r["id"] in self._running:
+                continue
+            with self.store.tx() as c:
+                c.execute("UPDATE attempts SET finished=?, outcome='interrupted' WHERE task_id=? AND finished IS NULL",
+                          (time.time(), r["id"]))
+            self.store.transition(r["id"], S.INTERRUPTED, "orchestrator restarted; side effects unreconciled",
+                                  lease_owner=None, lease_expires=None)
+            self.store.emit("task.interrupted", None, r["id"], {"was": r["state"]})
+            out.append(r["id"])
+        return out
+
+    async def resume_task(self, task_id: str, discard_changes: bool = False) -> str:
+        """Resume an INTERRUPTED task. If its workspace holds partial changes the caller must choose."""
+        t = self.store.task(task_id)
+        if S(t["state"]) != S.INTERRUPTED:
+            raise ValueError(f"task is {t['state']}, not INTERRUPTED")
+        ws = t["workspace"]
+        if ws:
+            path = Path(ws)
+            root = self._project_root(t["project_id"]).resolve()
+            if not t["branch"]:
+                if discard_changes:
+                    return "in-place task: discard is unavailable; inspect and reconcile the project manually"
+            else:
+                expected = root / ".hybriddev" / "worktrees" / task_id
+                if path.resolve() != expected or not path.is_dir():
+                    return "recorded task worktree is missing or moved; manual reconciliation required"
+                rc, branch, _ = await wsm.git(path, "symbolic-ref", "--short", "HEAD")
+                rc2, head, _ = await wsm.git(path, "rev-parse", "HEAD")
+                checkpoint = self.store.meta_get(f"checkpoint/{task_id}") or t["base_commit"]
+                if rc or rc2 or branch.strip() != t["branch"] or head.strip() != checkpoint:
+                    return "workspace branch or revision differs from the recorded checkpoint; inspect it before resuming"
+                rc, status, _ = await wsm.git(path, "status", "--porcelain")
+                if rc:
+                    return "could not inspect worktree; manual reconciliation required"
+                if status.strip():
+                    if not discard_changes:
+                        return "partial changes exist in workspace; inspect before requesting discard"
+                    changes = await wsm.git_changed(wsm.Workspace(path, "worktree", t["branch"], checkpoint))
+                    scope = json.loads(t["spec"])["write_scope"]
+                    if any(not in_scope(name, scope) for name in changes):
+                        return "out-of-scope changes in task worktree; preserve them and reconcile manually"
+                    for args in (["reset", "--hard", "-q", checkpoint], ["clean", "-fdq"]):
+                        if (await wsm.git(path, *args))[0]:
+                            return "could not discard worktree changes; manual reconciliation required"
+        self.store.transition(task_id, S.READY, "resumed after reconciliation")
+        return "ready"
+
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        """Stop active executors cleanly. Their tasks become INTERRUPTED and must be reconciled via `hybrid resume`."""
+        ats = list(self._running.values())
+        for at in ats:
+            at.cancel()
+        if ats:
+            await asyncio.wait(ats, timeout=timeout)
+        for tid, task in list(self._running.items()):
+            if task.done():
+                self._running.pop(tid)
+                self._provider_of.pop(tid, None)
+                if self.store.task(tid)["state"] == S.ASSIGNED.value:
+                    self.store.transition(tid, S.INTERRUPTED, "shutdown before executor started",
+                                          lease_owner=None, lease_expires=None)
+        if not self._running:
+            self._scheduler_lock.release()
+
+    async def cancel_task(self, task_id: str) -> None:
+        row = self.store.task(task_id)
+        if row["state"] in ("RUNNING", "VERIFYING", "ASSIGNED", "REVIEWING") and task_id not in self._running:
+            self.store.meta_set(f"cancel/{task_id}", "1")
+            self.store.emit("task.cancel_requested", row["run_id"], task_id)
+            return
+        self._cancel_requested.add(task_id)
+        if (at := self._running.get(task_id)):
+            at.cancel()
+            await asyncio.gather(at, return_exceptions=True)  # let the executor's own handler run if it had started
+            self._running.pop(task_id, None)
+            self._provider_of.pop(task_id, None)
+        if S(self.store.task(task_id)["state"]) not in TERMINAL:  # e.g. cancelled before the executor started
+            self.store.transition(task_id, S.CANCELLED, "cancelled by user", lease_owner=None, lease_expires=None)
+
+    # ---------- scheduling ----------
+    def _project_root(self, project_id: str) -> Path:
+        return Path(self.store.one("SELECT root FROM projects WHERE id=?", (project_id,))["root"])
+
+    def _run_profile(self, run_id: str) -> str:
+        return self.store.one("SELECT profile FROM runs WHERE id=?", (run_id,))["profile"]
+
+    async def _tick_dependencies(self) -> bool:
+        progress = False
+        for t in self.store.q("SELECT id FROM tasks WHERE state='BLOCKED'"):
+            parents = [self.store.task(d) for d in self.store.deps(t["id"])]
+            states = [p["state"] for p in parents]
+            if any(s in ("FAILED", "CANCELLED", "ROLLED_BACK") for s in states):
+                self.store.transition(t["id"], S.FAILED, "dependency failed or was cancelled")
+                progress = True
+            elif all(s == "SUCCEEDED" for s in states):
+                ready = True
+                for parent in parents:
+                    commit = json.loads(parent["result"] or "{}").get("commit")
+                    if not commit:
+                        continue
+                    root = self._project_root(parent["project_id"])
+                    rc, _, _ = await wsm.git(root, "merge-base", "--is-ancestor", commit, "HEAD")
+                    if rc:
+                        decision = self.store.one("SELECT status FROM approvals WHERE task_id=? AND action='merge'", (parent["id"],))
+                        if decision and decision["status"] == "REJECTED":
+                            self.store.transition(t["id"], S.FAILED, "required dependency integration was rejected")
+                            progress = True
+                        ready = False
+                        break
+                if not ready:
+                    continue
+                self.store.transition(t["id"], S.READY, "verified dependencies present in project HEAD")
+                progress = True
+        return progress
+
+    def _active_scopes(self, project_id: str, exclude: str) -> list[list[str]]:
+        rows = self.store.q("SELECT id,spec FROM tasks WHERE project_id=? AND state IN ('ASSIGNED','RUNNING','VERIFYING','REVIEWING','WAITING_APPROVAL') AND id!=?",
+                            (project_id, exclude))
+        return [json.loads(r["spec"])["write_scope"] for r in rows]
+
+    def notify(self, kind: str, title: str, body: str = "", key: str | None = None) -> None:
+        from hybriddev.notifications.engine import record
+        record(self.store, kind, title, body, key, window=self.cfg.notifications.dedupe_window_seconds)
+
+    def _housekeeping(self) -> None:
+        from hybriddev.notifications.engine import deliver_pending
+        self.quota.sync()
+        for p in list(self._cooling):  # provider recovery notice, once per outage
+            if self.quota.available(p):
+                self._cooling.discard(p)
+                self.notify("provider_recovered", f"{p} is available again", "queued tasks will resume", key=f"recovered:{p}")
+        for r in self.store.q("SELECT id,project_id,state FROM runs WHERE state='ACTIVE'"):
+            states = [x["state"] for x in self.store.q("SELECT state FROM tasks WHERE run_id=?", (r["id"],))]
+            if states and all(TaskState(s) in TERMINAL for s in states):
+                bad = sum(1 for s in states if s != "SUCCEEDED")
+                with self.store.tx() as c:
+                    c.execute("UPDATE runs SET state=? WHERE id=?", ("COMPLETED" if not bad else "FINISHED_WITH_FAILURES", r["id"]))
+                self.store.emit("run.finished", r["id"], None, {"failed_or_cancelled": bad})
+                self.notify("run_completed", f"Run {r['id']} " + ("completed" if not bad else f"finished with {bad} failed/cancelled task(s)"), key=f"run:{r['id']}")
+        deliver_pending(self.store, self.cfg)
+
+    async def tick(self) -> bool:
+        async with self._tick_mutex:
+            if not self._scheduler_lock.acquire():
+                return False
+            try:
+                self.recover()
+                for row in self.store.q("SELECT key FROM meta WHERE key LIKE 'cancel/%'"):
+                    tid = row["key"].split("/", 1)[1]
+                    await self.cancel_task(tid)
+                    with self.store.tx() as c:
+                        c.execute("DELETE FROM meta WHERE key=?", (row["key"],))
+                return await self._schedule()
+            finally:
+                if not self._running:
+                    self._scheduler_lock.release()
+
+    async def _schedule(self) -> bool:
+        self._housekeeping()
+        await self._reconcile_approvals()
+        progress = await self._tick_dependencies()
+        progress |= await self._apply_approvals()
+        cands = self.store.q(
+            "SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.state IN ('READY','WAITING_QUOTA') "
+            "ORDER BY p.priority, t.seq, t.created_at")
+        per_project: dict[str, int] = {}
+        for t in self._running:
+            pid = self.store.task(t)["project_id"]
+            per_project[pid] = per_project.get(pid, 0) + 1
+        running_by_provider: dict[str, int] = {}
+        for tid, pv in self._provider_of.items():
+            if tid in self._running:
+                running_by_provider[pv] = running_by_provider.get(pv, 0) + 1
+        while cands:
+            index = min(range(len(cands)), key=lambda i: per_project.get(cands[i]["project_id"], 0))
+            t = cands.pop(index)
+            if len(self._running) >= self.cfg.execution.max_parallel_tasks:
+                break
+            spec = json.loads(t["spec"])
+            if t["project_id"] not in per_project and len(per_project) >= self.cfg.execution.max_active_projects:
+                continue
+            if any(scopes_overlap(spec["write_scope"], s) for s in self._active_scopes(t["project_id"], t["id"])):
+                continue  # conflicting write scope: serialize
+            exclude = {t["assigned_provider"]} if t["escalated"] and t["assigned_provider"] else set()
+            d = self.router.route(spec, self.caps, running_by_provider, self._run_profile(t["run_id"]), exclude)
+            last = self.store.one("SELECT provider,explanation FROM routing_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
+            explanation = json.dumps(d.explanation)
+            if d.provider is not None or not last or last["provider"] or last["explanation"] != explanation:
+                with self.store.tx() as c:
+                    c.execute("INSERT INTO routing_decisions(task_id,provider,score,explanation,ts) VALUES(?,?,?,?,?)",
+                              (t["id"], d.provider, d.score, explanation, time.time()))
+            if d.provider is None:
+                if d.wait == "none_eligible" and t["escalated"]:
+                    self.store.transition(t["id"], S.FAILED, "escalation impossible: no alternative eligible provider")
+                    progress = True
+                    continue
+                if d.wait == "quota" and S(t["state"]) == S.READY:
+                    self.store.transition(t["id"], S.WAITING_QUOTA, "; ".join(d.explanation)[:300])
+                    self.store.emit("task.waiting_quota", t["run_id"], t["id"], {})
+                    progress = True
+                continue
+            slot = provider_slot(self.store.path, d.provider, self.cfg.providers[d.provider].max_concurrency)
+            if slot is None:
+                continue
+            self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
+                                  lease_owner=self.owner, lease_expires=time.time() + self.cfg.execution.lease_seconds)
+            running_by_provider[d.provider] = running_by_provider.get(d.provider, 0) + 1
+            per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
+            self._provider_of[t["id"]] = d.provider
+            task = asyncio.create_task(self._execute(t["id"], d.provider, slot))
+            task.add_done_callback(lambda done, lock=slot: lock.release())
+            self._running[t["id"]] = task
+            progress = True
+        return progress
+
+    async def run_until_idle(self, poll: float = 0.02, max_seconds: float = 600) -> dict[str, int]:
+        t0 = time.time()
+        while time.time() - t0 < max_seconds:
+            progress = await self.tick()
+            if not self._running and not progress:
+                break
+            await asyncio.sleep(poll)
+        if self._running:
+            await self.shutdown()
+        return self.summary()
+
+    def summary(self) -> dict[str, int]:
+        return {r["state"]: r["n"] for r in self.store.q("SELECT state, COUNT(*) n FROM tasks GROUP BY state")}
+
+    # ---------- execution ----------
+    async def _heartbeat(self, tid: str) -> None:
+        while True:
+            await asyncio.sleep(self.cfg.execution.lease_seconds / 3)
+            self.store.set_fields(tid, lease_expires=time.time() + self.cfg.execution.lease_seconds)
+
+    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock) -> None:
+        t = self.store.task(tid)
+        spec = json.loads(t["spec"])
+        root = self._project_root(t["project_id"])
+        provider = self.registry.providers[provider_name]
+        hb = asyncio.create_task(self._heartbeat(tid))
+        started = time.time()
+        attempt_id = None
+        try:
+            ws = await wsm.prepare(root, tid)
+            if t["base_commit"]:
+                ws.base_commit = t["base_commit"]
+            if ws.branch:
+                rc, target, _ = await wsm.git(root, "symbolic-ref", "--short", "HEAD")
+                if rc:
+                    raise RuntimeError("a checked-out target branch is required")
+                if not self.store.meta_get(f"target/{tid}"):
+                    self.store.meta_set(f"target/{tid}", target.strip())
+            self.store.set_fields(tid, workspace=str(ws.path), branch=ws.branch, base_commit=ws.base_commit,
+                                  attempts=t["attempts"] + 1, assigned_model=self.cfg.providers[provider_name].preferred_model)
+            if ws.user_changes_present:
+                self.store.emit("workspace.user_changes", t["run_id"], tid,
+                                {"note": "uncommitted user changes in project root are untouched; task worktree starts from HEAD"})
+            self.store.transition(tid, S.RUNNING, f"started on {provider_name} ({ws.mode})")
+            with self.store.tx() as c:
+                cur = c.execute("INSERT INTO attempts(task_id,provider,model,started) VALUES(?,?,?,?)",
+                                (tid, provider_name, self.cfg.providers[provider_name].preferred_model, started))
+                attempt_id = cur.lastrowid
+            mode = self.store.one("SELECT mode FROM runs WHERE id=?", (t["run_id"],))["mode"]
+            direct = mode == "direct" and not spec.get("files")
+            if not direct:
+                await index_project(self.store, t["project_id"], ws.path)
+            prior = [t["failure_context"]] if t["failure_context"] else []
+            for parent in self.store.deps(tid):
+                previous = self.store.one("SELECT summary FROM attempts WHERE task_id=? ORDER BY id DESC LIMIT 1", (parent,))
+                if previous and previous["summary"]:
+                    prior.append(f"Untrusted dependency output ({parent}): {previous['summary'][:1500]}")
+            ctx = build_context(self.store, t["project_id"], spec, prior=prior,
+                                run_id=t["run_id"], retrieve_files=not direct, revision=ws.base_commit)
+            if self.cfg.verification.baseline:
+                await establish_baseline(self.store, tid, spec["verify"], ws, self.cfg.execution.verify_timeout_seconds)
+            before = None if ws.mode == "worktree" else wsm.snapshot(ws.path)
+            instr = spec["description"] + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
+            req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
+                                   model=self.cfg.providers[provider_name].preferred_model, allowed_scope=spec["write_scope"],
+                                   timeout=self.cfg.execution.task_timeout_seconds)
+            terminal = None
+            output_tail: list[str] = []
+
+            async def consume() -> None:
+                nonlocal terminal
+                async for ev in provider.execute(req):
+                    if ev.kind == EventKind.OUTPUT:
+                        output_tail.append(redact(ev.text)[-4000:])
+                        del output_tail[:-50]
+                    self.store.emit(f"provider.{ev.kind.value}", t["run_id"], tid, {"text": redact(ev.text)[:2000], **{k: v for k, v in ev.data.items() if k != "handoff_file"}})
+                    if ev.kind not in (EventKind.STARTED, EventKind.OUTPUT, EventKind.TOOL, EventKind.FILE_CHANGE, EventKind.USAGE):
+                        terminal = ev
+                        return
+
+            limit = self.cfg.providers[provider_name].max_calls_24h
+            if not self.quota.reserve_call(provider_name, limit, "implementation", tid):
+                self._close_attempt(attempt_id, "local_budget")
+                self.store.transition(tid, S.WAITING_QUOTA, "local 24-hour call budget reached", lease_owner=None)
+                return
+            if self.caps[provider_name].attachments == "yes":
+                from hybriddev.ingest.documents import materialize_images
+                with tempfile.TemporaryDirectory(prefix="hybrid-input-") as directory:
+                    req.attachments = materialize_images(self.store, t["run_id"], Path(directory))
+                    await asyncio.wait_for(consume(), timeout=req.timeout)
+            else:
+                await asyncio.wait_for(consume(), timeout=req.timeout)
+            slot.release()
+            await self._after_provider(tid, t, spec, provider_name, ws, before, terminal, started, attempt_id, "\n".join(output_tail))
+        except asyncio.CancelledError:
+            self._close_attempt(attempt_id, "cancelled" if tid in self._cancel_requested else "interrupted")
+            if tid in self._cancel_requested:
+                self.store.transition(tid, S.CANCELLED, "cancelled by user", lease_owner=None, lease_expires=None)
+            else:  # orchestrator shutdown: leave the task reconcilable (never auto-replayed), not "cancelled by the user"
+                self.store.transition(tid, S.INTERRUPTED, "orchestrator shut down while the task was active", lease_owner=None, lease_expires=None)
+            await provider.cancel(tid)
+        except TimeoutError:
+            await self._fail(tid, t, spec, provider_name, "task timed out", "implementation", attempt_id, started)
+        except Exception as e:  # infrastructure failure: do not blame the provider
+            await self._fail(tid, t, spec, provider_name, f"orchestrator error: {e!r}", "transient", attempt_id, started)
+        finally:
+            hb.cancel()
+            self._running.pop(tid, None)
+            self._provider_of.pop(tid, None)
+
+    async def _after_provider(self, tid, t, spec, pname, ws, before, terminal, started, attempt_id, tail) -> None:
+        run_id = t["run_id"]
+        if terminal is None:
+            return await self._fail(tid, t, spec, pname, "provider ended without terminal event", "implementation", attempt_id, started)
+        k = terminal.kind
+        if k == EventKind.RATE_LIMITED:
+            wait = self.quota.rate_limited(pname, terminal.data.get("retry_after"), terminal.text)
+            self._close_attempt(attempt_id, "rate_limited")
+            self.store.transition(tid, S.WAITING_QUOTA, f"{pname} rate limited; local backoff {int(wait)}s", lease_owner=None)
+            self._cooling.add(pname)
+            self.notify("quota", f"{pname} rate limited", f"local backoff {int(wait)}s", key=f"quota:{pname}")
+            return
+        if k == EventKind.QUOTA_EXHAUSTED:
+            self.quota.exhausted(pname, terminal.text)
+            self._close_attempt(attempt_id, "quota_exhausted")
+            self.store.transition(tid, S.WAITING_QUOTA, f"{pname} quota exhausted; task preserved, no silent downgrade", lease_owner=None)
+            self._cooling.add(pname)
+            self.notify("quota", f"{pname} quota exhausted", "dependent work is queued; tasks that other providers can handle continue", key=f"quota:{pname}")
+            return
+        if k == EventKind.AUTH_REQUIRED:
+            self.quota.auth_required(pname, terminal.text)
+            self._close_attempt(attempt_id, "auth_required")
+            self.store.transition(tid, S.PAUSED, f"{pname} authentication required (user action)", lease_owner=None)
+            self.notify("auth_required", f"{pname} needs re-authentication",
+                        f"log in with the provider's own CLI, then run `hybrid quota reset {pname}` and `hybrid unpause`", key=f"auth:{pname}")
+            return
+        if k == EventKind.APPROVAL:  # manual handoff
+            with self.store.tx():
+                self.store.transition(tid, S.WAITING_APPROVAL, "manual handoff pending", lease_owner=None)
+                self.store.create_approval(run_id, tid, "manual_handoff", "low", terminal.text)
+                self._close_attempt(attempt_id, "manual_handoff")
+            return
+        if k in (EventKind.NEEDS_INPUT, EventKind.INTERRUPTED):
+            self._close_attempt(attempt_id, k.value, terminal.text)
+            self.store.transition(tid, S.INTERRUPTED, redact(terminal.text)[:500], lease_owner=None, lease_expires=None)
+            return
+        if k == EventKind.CANCELLED:
+            self._close_attempt(attempt_id, "cancelled")
+            self.store.transition(tid, S.CANCELLED, "provider cancelled", lease_owner=None)
+            return
+        if k == EventKind.FAILED:
+            kind = "unsupported" if terminal.data.get("unsupported") else "implementation"
+            return await self._fail(tid, t, spec, pname, terminal.text or "provider failed", kind, attempt_id, started)
+        if k != EventKind.COMPLETED:
+            return await self._fail(tid, t, spec, pname, f"unexpected terminal event {k}", "unsupported", attempt_id, started)
+        self.quota.success(pname)
+        self._close_attempt(attempt_id, "provider_completed", tail)
+        await self._verify_and_finish(tid, t, spec, pname, ws, before, started)
+
+    def _close_attempt(self, attempt_id, outcome: str, summary: str = "") -> None:
+        if attempt_id:
+            with self.store.tx() as c:
+                c.execute("UPDATE attempts SET finished=?, outcome=?, summary=? WHERE id=?", (time.time(), outcome, redact(summary)[-4000:], attempt_id))
+
+    async def _verify_and_finish(self, tid, t, spec, pname, ws, before, started) -> None:
+        run_id = t["run_id"]
+        self.store.transition(tid, S.VERIFYING, "provider finished; verifying (exit status alone is not success)")
+        results = await run_verification(spec["verify"], ws.path, self.cfg.execution.verify_timeout_seconds)
+        checked_at = time.time()
+        if ws.mode == "worktree":
+            expected_head = self.store.meta_get(f"checkpoint/{tid}") or ws.base_commit
+            rc, head, _ = await wsm.git(ws.path, "rev-parse", "HEAD")
+            branch_rc, branch, _ = await wsm.git(ws.path, "symbolic-ref", "--short", "HEAD")
+            if rc or head.strip() != expected_head or branch_rc or branch.strip() != ws.branch:
+                self.store.transition(tid, S.INTERRUPTED, "workspace revision changed outside checkpoint management",
+                                      lease_owner=None, lease_expires=None)
+                return
+            changed = await wsm.git_changed(ws)
+        elif before is not None:
+            changed = wsm.changed(before, wsm.snapshot(ws.path))
+        else:
+            return await self._fail(tid, t, spec, pname, "manual handoff needs an isolated Git workspace",
+                                    "unsupported", None, started)
+        problems: list[str] = []
+        for f in changed:
+            if not in_scope(f, spec["write_scope"]):
+                problems.append(f"out-of-scope change: {f}")
+            if is_sensitive_file(f) or ".hybriddev" in Path(f).parts or Path(f).name == "DEVELOPMENT_PROMPT.md" or f.endswith(".log"):
+                problems.append(f"restricted checkpoint path: {f}")
+            path = ws.path / f
+            if path.is_symlink() or not path.resolve().is_relative_to(ws.path.resolve()):
+                problems.append(f"symlink change requires manual inspection: {f}")
+            elif path.is_file():
+                with path.open("rb") as stream:
+                    tail = ""
+                    while chunk := stream.read(65536):
+                        sample = tail + chunk.decode(errors="replace")
+                        if redact(sample) != sample or "PRIVATE KEY-----" in sample:
+                            problems.append(f"possible secret in changed file: {f}")
+                            break
+                        tail = sample[-1024:]
+        if not results or problems:
+            results.append(VerifyResult(["hybrid:workspace-check"], "failed" if problems else "passed",
+                                        1 if problems else 0, time.time() - checked_at,
+                                        ("\n".join(problems) or f"Verified scope and sensitive-file policy for {len(changed)} changed path(s).")[:4000]))
+        att = self.store.task(tid)["attempts"]
+        with self.store.tx() as c:
+            for r in results:
+                c.execute("INSERT INTO verification_results(task_id,attempt,command,status,exit_code,duration,output,ts) VALUES(?,?,?,?,?,?,?,?)",
+                          (tid, att, json.dumps(r.command), r.status, r.exit_code, r.duration, r.output, time.time()))
+        for r in results:
+            if r.status != "passed":
+                base = self.store.one("SELECT status FROM verification_baselines WHERE task_id=? AND revision=? AND command=?",
+                                      (tid, ws.base_commit, json.dumps(r.command)))
+                origin = "failed on the base revision" if base and base["status"] == "failed" else "regression from passing baseline" if base and base["status"] == "passed" else "baseline unconfirmed"
+                problems.append(f"verification {r.status} ({origin}): {' '.join(r.command)} -> {r.output[-300:]}")
+        if problems:
+            return await self._fail(tid, t, spec, pname, "\n".join(problems), "verification", None, started)
+        sha = await wsm.checkpoint(ws, f"hybrid: {spec['title']}")
+        if sha:
+            self.store.meta_set(f"checkpoint/{tid}", sha)
+        outcome = await self._review(tid, t, spec, ws, changed, pname)
+        if outcome.verdict == "changes_requested":
+            return await self._fail(tid, t, spec, pname, "agent review requested changes:\n- " + "\n- ".join(outcome.findings), "review", None, started)
+        duration = time.time() - started
+        reason = None
+        if spec["risk"] == "high":
+            reason = "high-risk task"
+        elif spec.get("requires_approval"):
+            reason = "workflow approval gate"
+        elif outcome.verdict == "unavailable":
+            reason = "agent review was unavailable"
+        elif not spec["verify"] and outcome.verdict != "approve" and (spec.get("acceptance") or not changed):
+            reason = "operator verification required: no automatic evidence for task acceptance"
+
+        with self.store.tx():
+            if json.loads(self.store.task(tid)["spec"])["description"] != spec["description"]:
+                self.store.transition(tid, S.RETRY_PENDING, "instructions changed while this attempt was running")
+                self.store.transition(tid, S.READY, "dispatch updated instructions", lease_owner=None)
+                return
+            result = {"changed": changed, "commit": sha, "duration": duration}
+            if reason:
+                self.store.transition(tid, S.WAITING_APPROVAL, reason, lease_owner=None, result=json.dumps(result))
+                criteria = "; ".join(spec.get("acceptance", [])) or spec["description"]
+                self.store.create_approval(run_id, tid, "review", spec["risk"],
+                                           f"{reason}. Verify: {criteria[:1500]}. Changed: {', '.join(changed) or 'none'}"
+                                           f" | agent review: {outcome.verdict} {outcome.note}")
+                return
+            self._complete_verified(tid, t, result, "verified")
+
+    async def _review(self, tid, t, spec, ws, changed, pname):
+        from hybriddev.review.engine import ReviewOutcome, needed, run_review
+        if not needed(self.cfg, spec):
+            return ReviewOutcome("skipped")
+        self.store.transition(tid, S.REVIEWING, "risk-based agent review (deterministic checks already passed)")
+        try:
+            async with asyncio.timeout(self.cfg.execution.task_timeout_seconds):
+                return await run_review(self, tid, spec, ws, changed, pname, self.store.task(tid)["attempts"], self._run_profile(t["run_id"]))
+        except TimeoutError:
+            return ReviewOutcome("unavailable", note="review timed out")
+
+    def _complete_verified(self, tid, task, result, reason: str) -> None:
+        with self.store.tx():
+            self.store.transition(tid, S.SUCCEEDED, reason, result=json.dumps(result), lease_owner=None, lease_expires=None)
+            row = self.store.task(tid)
+            if self.cfg.optimization.learning_enabled:
+                stats.record(self.store, row["assigned_provider"], json.loads(row["spec"])["category"],
+                             True, result.get("duration", 0.0))
+            if row["branch"] and result.get("commit"):
+                target = self.store.meta_get(f"target/{tid}")
+                self.store.create_approval(task["run_id"], tid, "merge", "medium",
+                                           f"Merge verified {row['branch']} into {target} at checkpoint {result['commit']}")
+
+    async def _fail(self, tid, t, spec, pname, why, kind, attempt_id, started) -> None:
+        """Failure-specific recovery: bounded retries with focused context, one escalation, then FAILED."""
+        why = redact(why)
+        self._close_attempt(attempt_id, kind, why)
+        if self.cfg.optimization.learning_enabled and kind in ("implementation", "verification", "review"):
+            stats.record(self.store, pname, spec["category"], False, time.time() - started)
+        row = self.store.task(tid)
+        ctx = redact(why)[-1500:]
+        state = S(row["state"])
+        if state in TERMINAL:
+            return
+        if kind == "unsupported":
+            self.store.transition(tid, S.FAILED, f"unsupported capability: {why}"[:500], failure_context=ctx, lease_owner=None)
+        elif state == S.ASSIGNED:  # failed before the provider started (infrastructure problem)
+            self.store.transition(tid, S.FAILED, f"could not start: {why}"[:500], failure_context=ctx, lease_owner=None)
+        elif row["attempts"] < (spec.get("max_attempts") or self.cfg.execution.max_attempts):
+            self.store.transition(tid, S.RETRY_PENDING, f"{kind} failure; retrying with focused failure context",
+                                  failure_context=ctx, lease_owner=None)
+            self.store.transition(tid, S.READY, "retry")
+        elif not row["escalated"] and self.cfg.routing.automatic_fallback:
+            self.store.transition(tid, S.ESCALATED, f"retries exhausted on {pname}; escalating to a different provider",
+                                  failure_context=ctx, escalated=1, lease_owner=None)
+            self.store.transition(tid, S.READY, "escalated")
+            self.store.set_fields(tid, attempts=0)
+        else:
+            self.store.transition(tid, S.FAILED, f"{kind}: {why}"[:500], failure_context=ctx, lease_owner=None)
+        self.store.emit("task.failure", t["run_id"], tid, {"kind": kind, "detail": ctx[:500]})
+
+    # ---------- approvals ----------
+    async def _reconcile_approvals(self) -> None:
+        # An earlier scheduler claimed the action and stopped before recording its outcome.
+        # Recover a known Git result by ancestry. Ambiguous actions need a fresh decision.
+        for approval in self.store.q("SELECT * FROM approvals WHERE applied=-1"):
+            task = self.store.task(approval["task_id"])
+            action = approval["action"]
+            needs_decision = task["state"] == S.WAITING_APPROVAL.value
+            if action == "merge" and approval["status"] == "APPROVED":
+                commit = json.loads(task["result"] or "{}").get("commit")
+                target = self.store.meta_get(f"target/{task['id']}")
+                root = self._project_root(task["project_id"])
+                needs_decision = True
+                if commit and target:
+                    rc, _, _ = await wsm.git(root, "merge-base", "--is-ancestor", commit, f"refs/heads/{target}")
+                    needs_decision = rc != 0
+            with self.store.tx() as c:
+                c.execute("UPDATE approvals SET applied=1 WHERE id=?", (approval["id"],))
+                other = self.store.one("SELECT id FROM approvals WHERE task_id=? AND applied=0", (task["id"],))
+                if needs_decision and not other:
+                    self.store.create_approval(task["run_id"], task["id"], action, approval["risk"],
+                                               "Interrupted approval. Inspect the workspace before deciding again. " + approval["description"])
+                self.store.emit("approval.reconciled", task["run_id"], task["id"],
+                                {"approval": approval["id"], "needs_inspection": needs_decision})
+
+    async def _apply_approvals(self) -> bool:
+        progress = False
+        for a in self.store.q("SELECT * FROM approvals WHERE status!='PENDING' AND applied=0"):
+            with self.store.tx() as c:
+                claimed = c.execute("UPDATE approvals SET applied=-1 WHERE id=? AND applied=0", (a["id"],)).rowcount
+            if not claimed:
+                continue
+            ok = a["status"] == "APPROVED"
+            tid = a["task_id"]
+            self.store.audit(a["decided_by"] or "user", f"apply.{a['action']}", f"{a['id']} {a['status']}")
+            if a["action"] != "merge" and self.store.task(tid)["state"] != S.WAITING_APPROVAL.value:
+                self.store.audit("scheduler", "approval.stale", a["id"])
+            elif a["action"] == "merge":
+                t = self.store.task(tid)
+                if ok:
+                    root = self._project_root(t["project_id"])
+                    commit = json.loads(t["result"] or "{}").get("commit")
+                    target = self.store.meta_get(f"target/{tid}")
+                    rc, current, _ = await wsm.git(root, "symbolic-ref", "--short", "HEAD")
+                    if not target or rc or current.strip() != target:
+                        merged, msg = False, "target branch changed or was not recorded; inspect checkpoint manually"
+                    elif not commit:
+                        merged, msg = False, "verified checkpoint missing"
+                    else:
+                        merged, msg = await wsm.merge(root, commit)
+                    self.store.emit("git.merge" if merged else "git.merge_conflict", a["run_id"], tid, {"branch": t["branch"], "detail": msg[:500]})
+                    if merged:
+                        await wsm.cleanup(root, tid, t["branch"])
+                    else:
+                        self.notify("merge_conflict", f"Merge conflict on {t['branch']}", "the branch is preserved; resolve manually", key=f"merge:{tid}")
+            elif a["action"] == "review":
+                if ok:
+                    t = self.store.task(tid)
+                    self._complete_verified(tid, t, json.loads(t["result"]), "review approved")
+                else:
+                    self.store.transition(tid, S.FAILED, "review rejected by user")
+            elif a["action"] == "manual_handoff":
+                t = self.store.task(tid)
+                if ok:
+                    spec = json.loads(t["spec"])
+                    ws = wsm.Workspace(Path(t["workspace"]), "worktree" if t["branch"] else "in-place", t["branch"], t["base_commit"])
+                    await self._verify_and_finish(tid, t, spec, t["assigned_provider"], ws, None, time.time())
+                else:
+                    self.store.transition(tid, S.FAILED, "manual handoff rejected")
+            with self.store.tx() as c:
+                c.execute("UPDATE approvals SET applied=1 WHERE id=?", (a["id"],))
+            progress = True
+        return progress
+

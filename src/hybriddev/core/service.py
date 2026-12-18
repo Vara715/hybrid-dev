@@ -1,0 +1,146 @@
+"""Shared application service used by CLI, API and tests (single place that creates runs)."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from hybriddev.ingest.documents import Document
+
+from hybriddev.config.settings import Config, data_dir
+from hybriddev.core.models import Plan, PlanTask
+from hybriddev.core.plan import classify, direct_plan, validate_tasks
+from hybriddev.storage.db import Store
+
+
+def open_store() -> Store:
+    return Store(data_dir() / "hybriddev.db")
+
+
+def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, profile: str | None = None,
+                documents: tuple[Document, ...] = ()) -> str:
+    from hybriddev.ingest.documents import attach
+    from hybriddev.orchestration.router import WEIGHTS
+
+    validate_tasks(plan.tasks)
+    selected = profile or cfg.optimization.profile
+    if selected not in WEIGHTS:
+        raise ValueError(f"unknown routing profile {selected!r}")
+    # The scheduler can see a run only after its DAG and input documents are complete.
+    providers = {name: value.model_dump() for name, value in cfg.providers.items() if value.enabled}
+    with store.tx():
+        pid = store.add_project(root)
+        rid = store.create_run(pid, prompt, plan.mode, selected)
+        specs = [dict(t.model_dump(), provider_policy=providers) for t in plan.tasks]
+        if cfg.verification.default_profile:
+            required = cfg.verification.profiles[cfg.verification.default_profile]
+            for spec in specs:
+                spec["verify"].extend(argv for argv in required if argv not in spec["verify"])
+        store.add_tasks(rid, pid, specs)
+        for document in documents:
+            attach(store, pid, rid, document)
+        store.audit("user", "run.submit", rid)
+    return rid
+
+
+def append_tasks(store: Store, run_id: str, additions: list[PlanTask], cfg: Config) -> dict[str, str]:
+    """Append to the DAG without changing an already-dispatched task or its prerequisites."""
+    import json
+
+    from hybriddev.core.plan import PlanError
+
+    if not additions:
+        raise PlanError("provide at least one new task")
+    with store.tx() as c:
+        run = store.one("SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run:
+            raise KeyError(run_id)
+        specs = [json.loads(row["spec"]) for row in store.q("SELECT spec FROM tasks WHERE run_id=? ORDER BY seq", (run_id,))]
+        existing = [PlanTask.model_validate({k: v for k, v in spec.items() if k in PlanTask.model_fields})
+                    for spec in specs]
+        validate_tasks(existing + additions)
+        policy = specs[0].get("provider_policy") if specs else None
+        new_specs = [task.model_dump() for task in additions]
+        for spec in new_specs:
+            if policy is not None:
+                spec["provider_policy"] = policy
+            if cfg.verification.default_profile:
+                spec["verify"].extend(cmd for cmd in cfg.verification.profiles[cfg.verification.default_profile] if cmd not in spec["verify"])
+        keys = store.add_tasks(run_id, run["project_id"], new_specs)
+        c.execute("UPDATE runs SET state='ACTIVE' WHERE id=?", (run_id,))
+        store.audit("user", "run.extend", f"{run_id} {list(keys)}")
+        store.emit("run.extended", run_id, None, {"tasks": keys})
+        return keys
+
+
+def plan_for_prompt(prompt: str, mode: str | None = None) -> Plan:
+    """Lightweight path: direct requests become one task with no model-based planning call."""
+    m = mode or classify(prompt)
+    if m == "direct":
+        return direct_plan(prompt)
+    # planned/project modes need a lead-agent plan (see `hybrid run --plan-file`); fall back to a single task
+    # clearly labelled as such so nothing is silently pretended.
+    plan = direct_plan(prompt, complexity="high" if m == "project" else "medium")
+    return plan.model_copy(update={"mode": m})
+
+
+# ---- operator controls shared by CLI, TUI and API (all act on the one authoritative store) ----
+def pause_task(store: Store, task_id: str) -> str:
+    """Pause a task that has not started. Running tasks can only be cancelled (no provider supports live pause)."""
+    from hybriddev.core.models import TaskState as S
+    st = S(store.task(task_id)["state"])
+    if st in (S.READY, S.QUEUED, S.WAITING_QUOTA):
+        store.transition(task_id, S.PAUSED, "paused by user")
+        store.audit("user", "task.pause", task_id)
+        return "paused"
+    return f"cannot pause a task in state {st.value}; only not-yet-started tasks can be paused"
+
+
+def unpause_task(store: Store, task_id: str) -> str:
+    from hybriddev.core.models import TaskState as S
+    if S(store.task(task_id)["state"]) != S.PAUSED:
+        return "task is not paused"
+    store.transition(task_id, S.READY, "resumed by user")
+    store.audit("user", "task.unpause", task_id)
+    return "ready"
+
+
+def reassign_task(store: Store, task_id: str, provider: str | None) -> str:
+    """Pin (or unpin with None) the provider of a task that has not started. Takes effect at next routing."""
+    import json
+
+    from hybriddev.core.models import TaskState as S
+    row = store.task(task_id)
+    if S(row["state"]) not in (S.READY, S.WAITING_QUOTA, S.PAUSED, S.BLOCKED):
+        return f"cannot reassign a task in state {row['state']}"
+    spec = json.loads(row["spec"])
+    spec["preferred_provider"] = provider
+    store.set_fields(task_id, spec=json.dumps(spec))
+    store.audit("user", "task.reassign", f"{task_id} -> {provider}")
+    store.emit("task.reassigned", row["run_id"], task_id, {"provider": provider})
+    return f"pinned to {provider}" if provider else "unpinned"
+
+
+def add_instruction(store: Store, task_id: str, text: str) -> str:
+    """Attach a user instruction to a task. Honest semantics: running providers cannot receive messages,
+    so for started tasks it is queued for the next attempt; for not-started tasks it applies at dispatch."""
+    import json
+
+    from hybriddev.core.models import ACTIVE
+    from hybriddev.core.models import TaskState as S
+    with store.tx() as c:
+        row = store.task(task_id)
+        st = S(row["state"])
+        if st in {S.SUCCEEDED, S.FAILED, S.CANCELLED, S.ROLLED_BACK}:
+            return f"task is {st.value}; instruction not applied"
+        spec = json.loads(row["spec"])
+        spec["description"] += f"\n\nAdditional user instruction: {text}"
+        store.set_fields(task_id, spec=json.dumps(spec))
+        store.audit("user", "task.instruction", task_id)
+        store.emit("instruction.queued", row["run_id"], task_id, {"text": text[:500], "state": st.value})
+        if st == S.WAITING_APPROVAL:
+            c.execute("UPDATE approvals SET status='SUPERSEDED',applied=1 WHERE task_id=? AND applied=0", (task_id,))
+            store.transition(task_id, S.READY, "updated instructions require fresh verification", result=None)
+    if st in ACTIVE:
+        return "queued: the running provider cannot receive messages; it applies to the next attempt/retry"
+    return "applied: will be included when the task is dispatched"

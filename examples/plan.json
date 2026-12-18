@@ -1,0 +1,5 @@
+{"mode": "planned", "tasks": [
+ {"id": "docs", "title": "Update docs", "description": "[mock:write:docs/usage.md=hello]", "write_scope": ["docs/**"], "category": "documentation", "complexity": "low"},
+ {"id": "api", "title": "Add API", "description": "[mock:write:api.py=x=1]", "write_scope": ["api.py"], "complexity": "high", "verify": [["python", "-c", "import os,sys; sys.exit(0 if os.path.exists('api.py') else 1)"]]},
+ {"id": "tests", "title": "Add tests", "description": "[mock:write:test_api.py=ok]", "write_scope": ["test_*.py"], "dependencies": ["api"]}
+]}

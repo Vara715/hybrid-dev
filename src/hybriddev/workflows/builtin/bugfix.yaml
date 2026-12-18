@@ -1,0 +1,23 @@
+version: 1
+name: bugfix
+description: Reproduce, fix and regression-test a bug
+mode: planned
+inputs:
+  issue: {required: true, description: "Bug description or error message"}
+  test_command: {type: command, description: "Command that verifies the result, e.g. pytest -q (optional)"}
+stages:
+  - id: reproduce
+    title: Reproduce {{issue}}
+    description: "Write a failing test that reproduces this bug: {{issue}}. Do not change production code in this step."
+    category: testing
+    complexity: low
+    write_scope: ["tests/**", "test/**"]
+  - id: fix
+    title: Fix {{issue}}
+    description: "Make the minimal production-code change that fixes: {{issue}}. The reproducing test must pass; do not weaken or delete tests."
+    category: bugfix
+    complexity: medium
+    depends_on: [reproduce]
+    verify: ["{{test_command}}"]
+completion_criteria:
+  - "the regression test passes and no existing test regressed"

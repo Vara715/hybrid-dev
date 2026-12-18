@@ -23,3 +23,5 @@ Checkpoint recovery now shares one implementation between CLI and authenticated 
 New runs persist execution settings atomically with submission. REST reads project settings against host configuration. Tests cover a restarted scheduler honoring the submitted zero-call budget, single-attempt policy, review and baseline settings, DAG extension and model/effort across implementation and review. Focused run-policy/review/core checks passed 23 tests. Run-policy and both stand-in adapter modules passed 19 tests after the model binding change.
 
 Run-level pause and unpause now persist in SQLite and are available from CLI and REST. Assignment rechecks run and task state under the claim transaction. The focused integration test passed across pause, DAG extension, a fresh scheduler, another run and authenticated unpause.
+
+Acceptance scenarios A and I now exercise the CLI end to end. Both passed in tests/integration/test_project_acceptance.py with the mock provider and real temporary Git repositories.

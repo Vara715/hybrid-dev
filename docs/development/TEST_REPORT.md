@@ -16,7 +16,7 @@ The resumed workspace uses Linux, the repository virtual environment and Python 
 
 | Scenario | Evidence in the automated suite | Scope |
 | --- | --- | --- |
-| A. New project | test_ai_planner_returns_validated_plan | Planning through execution covered. Empty-directory CLI scenario open. |
+| A. New project | test_new_project_from_master_prompt_through_approved_merge | Passed using an empty Git repository, mock planner and CLI merge approval. |
 | B. Existing project | test_worktree_isolation_preserves_user_changes_and_merge_needs_approval | User change preservation covered. End-to-end context relevance open. |
 | C. Hybrid execution | test_hybrid_run_routes_isolates_verifies_and_merges | Stand-in provider CLIs and real Git. |
 | D. Quota exhaustion | test_quota_exhaustion_preserves_task_and_other_provider_continues | Synthetic quota signals. |
@@ -24,7 +24,7 @@ The resumed workspace uses Linux, the repository virtual environment and Python 
 | F. Process death | test_scheduler_death_releases_ownership_without_replay | Separate worker process killed during a recorded attempt. |
 | G. Multiple projects | test_multi_project_global_concurrency_limit | Concurrency covered. Combined quota/context scenario open. |
 | H. Remote dashboard | test_api_requires_auth_and_replays_events | ASGI transport covered. Cross-device browser acceptance open. |
-| I. Simple request | test_cli_run_mock_end_to_end_and_exit_codes | CLI path covered. Single-scenario call-count assertion open. |
+| I. Simple request | test_simple_correction_uses_one_worker_without_index_or_agent_review | Passed with exactly one implementation call and an empty file index. |
 | J. Provider extension | test_provider_plugin_works_without_touching_scheduler | Local trusted plugin. |
 | K. Unsupported automation | test_antigravity_manual_handoff_flow | Manual handoff through verification. |
 

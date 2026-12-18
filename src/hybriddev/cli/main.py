@@ -117,6 +117,18 @@ def _mock_only(cfg) -> None:
 
 
 @app.command()
+def checks(project: Path = typer.Option(Path(".")), json_out: bool = typer.Option(False, "--json")) -> None:
+    """List verification commands detected from project manifests."""
+    from hybriddev.verification.discovery import discover_checks
+    commands = discover_checks(project.resolve())
+    if json_out:
+        _emit(commands, True)
+    else:
+        for argv in commands:
+            typer.echo(json.dumps(argv))
+
+
+@app.command()
 def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path] = typer.Option(None, "--prompt"),
         plan_file: Optional[Path] = typer.Option(None, "--plan-file", help="JSON plan (validated strictly)"),
         workflow: Optional[str] = typer.Option(None, "--workflow", help="workflow name or YAML path"),
@@ -124,6 +136,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         trust_commands: bool = typer.Option(False, "--trust-commands", help="allow verification commands from an untrusted workflow file"),
         attach: list[Path] = typer.Option([], "--attach", help="document to attach: md/txt/pdf/docx/image (repeatable)"),
         allow_sensitive: bool = typer.Option(False, "--allow-sensitive", help="permit sending attachments that look sensitive to providers"),
+        discover_checks_: bool = typer.Option(False, "--discover-checks", help="review manifest checks to add to each task"),
         ai_plan: bool = typer.Option(True, "--ai-plan/--no-ai-plan", help="use a lead agent to plan non-trivial prompts"),
         profile: Optional[str] = typer.Option(None), mock: bool = typer.Option(False, "--mock", help="use the mock provider only"),
         project: Path = typer.Option(Path(".")), json_out: bool = typer.Option(False, "--json")) -> None:
@@ -137,6 +150,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         if mock:
             _mock_only(cfg)
         notes: list[str] = []
+        review_commands = False
         approved_workflow = None
         if workflow:
             wf, origin = load_workflow(workflow, root)
@@ -157,11 +171,20 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             text = text or f"plan:{plan_file}"
         elif text:
             plan, notes = _plan_prompt(cfg, root, text, ai_plan)
-            if any(task.verify for task in plan.tasks):
-                _review_planned_commands(plan)
+            review_commands = any(task.verify for task in plan.tasks)
         else:
             out.print("[red]provide a prompt, --prompt FILE, --plan-file or --workflow[/red]")
             raise typer.Exit(EXIT_USAGE)
+        if discover_checks_:
+            from hybriddev.verification.discovery import discover_checks
+            detected = discover_checks(root)
+            for task in plan.tasks:
+                for argv in detected:
+                    if argv not in task.verify:
+                        task.verify.append(argv)
+                        review_commands = True
+        if review_commands:
+            _review_planned_commands(plan)
     except (ConfigError, PlanError, WorkflowError) as e:
         out.print(f"[red]{e}[/red]")
         raise typer.Exit(EXIT_USAGE)
@@ -204,7 +227,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
 
 def _review_planned_commands(plan: Plan) -> None:
     """Review generated argv before persisting dispatchable tasks."""
-    typer.echo("The planner proposes running these local verification commands.", err=True)
+    typer.echo("Review the proposed local verification commands.", err=True)
     for task in plan.tasks:
         for argv in task.verify:
             typer.echo(f"{task.id}  {json.dumps(argv, ensure_ascii=True)}", err=True)

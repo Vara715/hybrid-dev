@@ -15,3 +15,5 @@ Project/file workflow execution now records the approved argv, digest and run ID
 The two-process ownership regression starts a separate Python scheduler, observes its durable RUNNING attempt, ticks a competing scheduler, kills the owner and observes one INTERRUPTED attempt without replay. The focused test passed. Remaining P0 work includes executing dependent work privately before target integration, and racing multiple parallel dependency merges. Current dependency tests cover waiting for operator-approved integration.
 
 Private dependency integration is implemented. The orchestrator and planner/workflow modules passed 52 tests, followed by 2 additional multi-parent regressions. A child can verify before any target merge. Early child target approvals wait for the exact inherited commits. A conflicting private merge fails before a provider attempt. See OPERATIONS.md.
+
+Manifest-based check discovery is available through hybrid checks and hybrid run --discover-checks. The discovery and planner/workflow test modules passed 23 tests. Use the configured verification profile for preauthorized routine checks. See the operations guide for discovery scope.

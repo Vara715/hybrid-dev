@@ -1,3 +1,31 @@
-# Test report (v0.3.0)
-Linux, Python 3.12.3, git 2.43, Node 22, headless Chromium: `pytest -q` 110 passed (tests/smoke skipped by default); `npm test` 3 passed; `npm run build` OK; `ruff check src` clean.
-Not run: real Codex/Antigravity (opt-in smoke tests exist), Windows, macOS (CI matrix configured).
+# Verification on December 18
+
+The resumed workspace uses Linux, the repository virtual environment and Python 3.13. The first fail-fast run stopped at the legacy WebSocket token test after 11 passes and one skip. This sandbox blocks asyncio socket-pair wakeups. For in-process tests a temporary sitecustomize bounds selector waits to 20 ms. The application contains no test-environment polling changes.
+
+| Command, using the repository virtual environment | Result |
+| --- | --- |
+| python -m pytest -q tests/integration/test_api_auth.py tests/integration/test_api_cli.py | 10 passed |
+| python -m pytest -q tests/unit/test_migrations.py tests/integration/test_orchestrator.py -k 'migration or merge or crash' | 11 passed, 23 deselected |
+| python -m pytest -q tests/integration/test_workflows_planner.py | 21 passed |
+| python -m pytest -q tests/integration/test_process_ownership.py | 1 passed |
+| HYBRID_REAL_SMOKE=1 HYBRID_REAL_EXEC=0 python -m pytest -q tests/smoke -rs | 2 discovery tests passed, live execution skipped |
+| HYBRID_REAL_SMOKE=0 HYBRID_REAL_EXEC=0 python -m pytest -q -x -rs | 137 passed, 4 skipped in 65.27 s. Skips cover Playwright, two opt-in discovery tests and live execution. |
+| ruff check src | Passed |
+
+## Acceptance coverage
+
+| Scenario | Evidence in the automated suite | Scope |
+| --- | --- | --- |
+| A. New project | test_ai_planner_returns_validated_plan | Planning through execution covered. Empty-directory CLI scenario open. |
+| B. Existing project | test_worktree_isolation_preserves_user_changes_and_merge_needs_approval | User change preservation covered. End-to-end context relevance open. |
+| C. Hybrid execution | test_hybrid_run_routes_isolates_verifies_and_merges | Stand-in provider CLIs and real Git. |
+| D. Quota exhaustion | test_quota_exhaustion_preserves_task_and_other_provider_continues | Synthetic quota signals. |
+| E. Worker failure | test_escalation_to_other_provider | Bounded escalation with mock providers. |
+| F. Process death | test_scheduler_death_releases_ownership_without_replay | Separate worker process killed during a recorded attempt. |
+| G. Multiple projects | test_multi_project_global_concurrency_limit | Concurrency covered. Combined quota/context scenario open. |
+| H. Remote dashboard | test_api_requires_auth_and_replays_events | ASGI transport covered. Cross-device browser acceptance open. |
+| I. Simple request | test_cli_run_mock_end_to_end_and_exit_codes | CLI path covered. Single-scenario call-count assertion open. |
+| J. Provider extension | test_provider_plugin_works_without_touching_scheduler | Local trusted plugin. |
+| K. Unsupported automation | test_antigravity_manual_handoff_flow | Manual handoff through verification. |
+
+Browser execution, frontend rebuild, cross-device connectivity, Windows/macOS CI and live provider inference were outside this verification run. The shipped JavaScript predates the frontend authentication change. On a registry-connected host run `cd frontend && npm ci && npm test && npm run build`.

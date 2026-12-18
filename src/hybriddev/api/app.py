@@ -241,6 +241,16 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
             raise HTTPException(409, {"error": str(e)})
         return {"ok": True}
 
+    @app.post("/api/v1/tasks/{task_id}/rollback", dependencies=[Depends(auth)], status_code=201)
+    async def rollback(task_id: str):
+        from hybriddev.recovery.checkpoint import restore_checkpoint
+        if not store.one("SELECT id FROM tasks WHERE id=?", (task_id,)):
+            raise HTTPException(404, {"error": "unknown task"})
+        try:
+            return await restore_checkpoint(store, task_id)
+        except ValueError as exc:
+            raise HTTPException(409, {"error": str(exc)}) from exc
+
     @app.post("/api/v1/tasks/{task_id}/cancel", dependencies=[Depends(auth)])
     async def cancel(task_id: str):
         await orch.cancel_task(task_id)

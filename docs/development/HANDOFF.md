@@ -17,3 +17,5 @@ The two-process ownership regression starts a separate Python scheduler, observe
 Private dependency integration is implemented. The orchestrator and planner/workflow modules passed 52 tests, followed by 2 additional multi-parent regressions. A child can verify before any target merge. Early child target approvals wait for the exact inherited commits. A conflicting private merge fails before a provider attempt. See OPERATIONS.md.
 
 Manifest-based check discovery is available through hybrid checks and hybrid run --discover-checks. The discovery and planner/workflow test modules passed 23 tests. Use the configured verification profile for preauthorized routine checks. See the operations guide for discovery scope.
+
+Checkpoint recovery now shares one implementation between CLI and authenticated REST. The focused restore integration test passed using real Git and verifies preservation of staged, unstaged and private worktree edits. A failed verifier result disqualifies restoration.

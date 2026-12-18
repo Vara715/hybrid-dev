@@ -27,9 +27,9 @@ async def restore_checkpoint(store: Store, task_id: str) -> dict[str, str]:
     recorded = store.meta_get(f"checkpoint/{task_id}")
     if recorded and recorded != commit:
         raise ValueError("checkpoint record differs from the accepted task result")
-    evidence = store.one("SELECT id FROM verification_results WHERE task_id=? AND attempt=? AND status='passed' LIMIT 1",
+    evidence = store.q("SELECT status FROM verification_results WHERE task_id=? AND attempt=?",
                          (task_id, task["attempts"]))
-    if not evidence:
+    if not evidence or any(row["status"] != "passed" for row in evidence):
         raise ValueError("no passing verification recorded for the accepted attempt")
 
     root = Path(task["root"])

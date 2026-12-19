@@ -30,3 +30,29 @@ def test_online_backup_is_restorable(tmp_path):
     s.add_project(tmp_path)
     b = backup(s, tmp_path / "out" / "copy.db")
     assert Store(b).one("SELECT COUNT(*) n FROM projects")["n"] == 1
+
+
+def test_simultaneous_upgrade_preserves_one_preupgrade_backup(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from hybriddev.storage import migrations
+
+    path = tmp_path / "shared.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute("INSERT INTO projects VALUES('old','existing','/project',5,0)")
+    first_read = Barrier(2)
+    def synchronized_version(database):
+        version = current_version(database)
+        first_read.wait(timeout=5)
+        return version
+
+    monkeypatch.setattr(migrations, "current_version", synchronized_version)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stores = list(pool.map(Store, [path, path]))
+    assert all(db.one("SELECT name FROM projects WHERE id='old'")["name"] == "existing" for db in stores)
+    assert current_version(path) == LATEST
+    backup_file, = tmp_path.glob("*.bak-*")
+    assert current_version(backup_file) == 1
+    with sqlite3.connect(backup_file) as conn:
+        assert conn.execute("SELECT name FROM projects").fetchone()[0] == "existing"

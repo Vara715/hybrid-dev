@@ -74,10 +74,19 @@ class Store:
             return
         c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA foreign_keys=ON")
-        c.execute("PRAGMA busy_timeout=30000")
         try:
+            # Concurrent first opens can both try to upgrade a shared lock while
+            # enabling WAL. SQLite returns BUSY immediately for that operation.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            c.execute("PRAGMA foreign_keys=ON")
             yield c
         finally:
             c.close()

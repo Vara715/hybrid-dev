@@ -52,28 +52,38 @@ MIGRATIONS: list[tuple[int, str]] = [
 LATEST = MIGRATIONS[-1][0]
 
 
+def _schema_version(c: sqlite3.Connection) -> int:
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tasks','meta')")}
+    if "meta" in tables:
+        row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if row:
+            return int(row[0])
+    return int("tasks" in tables)
+
+
 def current_version(path: Path) -> int:
     if not path.exists() or path.stat().st_size == 0:
         return 0
-    c = sqlite3.connect(path)
+    c = sqlite3.connect(path, timeout=30)
     try:
-        r = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        return int(r[0]) if r else (1 if c.execute("SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone() else 0)
-    except sqlite3.OperationalError:
-        return 0
+        return _schema_version(c)
     finally:
         c.close()
 
 
 def migrate(store: Store) -> int:
-    cur = current_version(store.path)
-    if cur > LATEST:
-        raise RuntimeError(f"database schema {cur} is newer than supported version {LATEST}")
-    if cur == LATEST:
-        return cur
-    if cur >= 1:  # existing data: keep a restorable copy before touching it
-        backup(store, store.path.with_suffix(f".bak-v{cur}"))
+    if current_version(store.path) == LATEST:
+        return LATEST
     with store.tx() as c:
+        # A competing process can finish an upgrade while this connection waits
+        # for BEGIN IMMEDIATE. Only the writer that still sees old data backs it up.
+        cur = _schema_version(c)
+        if cur == LATEST:
+            return cur
+        if cur > LATEST:
+            raise RuntimeError(f"database schema {cur} is newer than supported version {LATEST}")
+        if cur >= 1:
+            backup(store, store.path.with_suffix(f".bak-v{cur}"))
         scripts = ([_m1()] if cur == 0 else []) + [sql for ver, sql in MIGRATIONS if ver > cur]
         for script in scripts:
             # All migration scripts consist of individual DDL statements. executescript()

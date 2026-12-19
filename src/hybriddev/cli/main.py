@@ -410,6 +410,17 @@ def projects(json_out: bool = typer.Option(False, "--json")) -> None:
     _emit(rows, json_out, table)
 
 
+@app.command("project-priority")
+def project_priority(project_id: str, priority: int = typer.Argument(..., min=0, max=10)) -> None:
+    """Set dispatch priority. Lower numbers go first among equally served projects."""
+    from hybriddev.core.service import set_project_priority
+    try:
+        set_project_priority(open_store(), project_id, priority)
+    except KeyError as exc:
+        raise typer.BadParameter("unknown project") from exc
+    typer.echo(f"{project_id} priority {priority}")
+
+
 @app.command("extend")
 def extend_run(run_id: str, plan_file: Path) -> None:
     """Append tasks from a reviewed JSON plan, including dependencies on existing task keys."""

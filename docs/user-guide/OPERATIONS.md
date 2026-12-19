@@ -105,3 +105,7 @@ Use `hybrid pause --run RUN_ID` to suspend new task assignments. Active attempts
 ### Experimental Linux verifier isolation
 
 Set `verification.isolation: bubblewrap` in the global configuration to require Bubblewrap for baseline and task verification commands. Projects can opt in but cannot weaken this host requirement. The wrapper requests private namespaces, an empty environment with a system PATH, read-only system runtime directories and a writable task checkout mounted at /workspace. Use tools available inside that runtime. In-process verifier plugins are unavailable in this mode. A missing executable or denied namespace setup fails verification. The default `host` mode continues to run trusted verifier commands under the operator account.
+
+### Project priorities
+
+Use `hybrid projects --json` to find a project ID, then `hybrid project-priority PROJECT_ID 2` to change its priority. Values range from 0 (highest) through 10. The default is 5. Authenticated clients can PATCH `/api/v1/projects/{project_id}/priority` with `{"priority":2}`. The scheduler first considers how many tasks each project already has running. Among equally loaded projects, a waiting project gains one effective priority point each time another project receives an assignment. This waiting credit persists across scheduler restarts.

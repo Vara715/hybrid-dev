@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from hybriddev import __version__
 from hybriddev.config.settings import ConfigError, data_dir, load_config
@@ -29,6 +29,7 @@ from hybriddev.core.service import (
     pause_task,
     plan_for_prompt,
     reassign_task,
+    set_project_priority,
     set_run_paused,
     submit_plan,
     unpause_task,
@@ -82,6 +83,10 @@ class WorkflowRunIn(BaseModel):
 class WorkflowImportIn(BaseModel):
     yaml: str
     confirm_commands: bool = False
+
+
+class ProjectPriority(BaseModel):
+    priority: int = Field(strict=True, ge=0, le=10)
 
 
 class RunIn(BaseModel):
@@ -280,6 +285,14 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
     @app.get("/api/v1/projects", dependencies=[Depends(auth)])
     def projects():
         return [dict(r) for r in store.q("SELECT * FROM projects ORDER BY name")]
+
+    @app.patch("/api/v1/projects/{project_id}/priority", dependencies=[Depends(auth)])
+    def project_priority(project_id: str, body: ProjectPriority):
+        try:
+            set_project_priority(store, project_id, body.priority)
+        except KeyError:
+            raise HTTPException(404, {"error": "unknown project"})
+        return {"id": project_id, "priority": body.priority}
 
     @app.get("/api/v1/overview", dependencies=[Depends(auth)])
     def overview():

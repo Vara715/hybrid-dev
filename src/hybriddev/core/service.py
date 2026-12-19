@@ -103,6 +103,19 @@ def plan_for_prompt(prompt: str, mode: str | None = None) -> Plan:
 
 
 # ---- operator controls shared by CLI, TUI and API (all act on the one authoritative store) ----
+def set_project_priority(store: Store, project_id: str, priority: int) -> None:
+    if type(priority) is not int or not 0 <= priority <= 10:
+        raise ValueError("project priority must be an integer from 0 through 10")
+    with store.tx() as c:
+        row = store.one("SELECT priority FROM projects WHERE id=?", (project_id,))
+        if not row:
+            raise KeyError(project_id)
+        if row["priority"] != priority:
+            c.execute("UPDATE projects SET priority=? WHERE id=?", (priority, project_id))
+            store.audit("user", "project.priority", f"{project_id} {row['priority']} -> {priority}")
+            store.emit("project.priority", None, None, {"project_id": project_id, "priority": priority})
+
+
 def set_run_paused(store: Store, run_id: str, paused: bool) -> str:
     state = "PAUSED" if paused else "ACTIVE"
     with store.tx() as c:

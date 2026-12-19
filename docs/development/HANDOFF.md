@@ -31,3 +31,5 @@ Experimental Linux verifier isolation is configurable. Required isolation fails 
 Schema v9 caches Python declarations and candidate local imports. Context retrieval resolves paths inside the same project, skips duplicate file contents, invalidates modified and removed entries, and preserves cached files if the Git inventory is truncated. Context, migration and memory tests passed 6 checks. The December 19 resume baseline passed 151 tests with 5 skips.
 
 Competing SQLite connections previously raced while enabling WAL and could both replay the same migration. Migration now rechecks the actual schema under BEGIN IMMEDIATE, takes the pre-upgrade backup under that lock, and retries a busy WAL mode switch. All four migration tests passed in 15 consecutive repetitions with independent connections racing on the same legacy database.
+
+Project priorities are editable through CLI and authenticated REST. The scheduler persists waiting credit with each successful assignment so a busy higher-priority project cannot indefinitely monopolize a single provider slot. The project-priority, multi-project and private fan-in selection passed 4 tests.

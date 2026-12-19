@@ -204,7 +204,7 @@ class Orchestrator:
         progress = await self._tick_dependencies()
         progress |= await self._apply_approvals()
         cands = self.store.q(
-            "SELECT t.* FROM tasks t JOIN projects p ON p.id=t.project_id JOIN runs r ON r.id=t.run_id WHERE r.state='ACTIVE' AND t.state IN ('READY','WAITING_QUOTA') "
+            "SELECT t.*,p.priority FROM tasks t JOIN projects p ON p.id=t.project_id JOIN runs r ON r.id=t.run_id WHERE r.state='ACTIVE' AND t.state IN ('READY','WAITING_QUOTA') "
             "ORDER BY p.priority, t.seq, t.created_at")
         per_run: dict[str, int] = {}
         per_project: dict[str, int] = {}
@@ -217,8 +217,16 @@ class Orchestrator:
         for tid, pv in self._provider_of.items():
             if tid in self._running:
                 running_by_provider[pv] = running_by_provider.get(pv, 0) + 1
+        old_wait = json.loads(self.store.meta_get("project_dispatch_wait") or "{}")
+        waited = {t["project_id"]: old_wait.get(t["project_id"], 0) for t in cands}
+
+        def order(i):
+            candidate = cands[i]
+            pid = candidate["project_id"]
+            return per_project.get(pid, 0), candidate["priority"] - waited[pid]
+
         while cands:
-            index = min(range(len(cands)), key=lambda i: per_project.get(cands[i]["project_id"], 0))
+            index = min(range(len(cands)), key=order)
             t = cands.pop(index)
             if len(self._running) >= self.cfg.execution.max_parallel_tasks:
                 break
@@ -260,6 +268,8 @@ class Orchestrator:
                     continue
                 self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
                                       lease_owner=self.owner, lease_expires=time.time() + cfg.execution.lease_seconds)
+                waited = {pid: 0 if pid == t["project_id"] else age + 1 for pid, age in waited.items()}
+                self.store.meta_set("project_dispatch_wait", json.dumps(waited))
             running_by_provider[d.provider] = running_by_provider.get(d.provider, 0) + 1
             per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
             self._provider_of[t["id"]] = d.provider

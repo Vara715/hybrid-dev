@@ -105,3 +105,49 @@ def test_missing_verifier_plugin_is_a_failure_not_a_pass():
     from hybriddev.verification.runner import run_verification
     r = asyncio.run(run_verification([["plugin:nope"]], Path("."), 5))
     assert r[0].status == "unavailable"
+
+
+def test_cli_digest_approval_is_exact_and_idempotent(tmp_path):
+    import json
+
+    from hybriddev.core.service import open_store
+
+    source = tmp_path / "example.py"
+    shutil.copy(EX / "echo_provider.py", source)
+    digest = loader.inspect(source)["sha256"]
+    args = ["plugin", "install", str(source), "--yes", "--sha256"]
+    assert runner.invoke(cli, [*args, "0" * 64]).exit_code == 2
+    assert not loader.listing()
+    for _ in range(2):
+        assert runner.invoke(cli, [*args, digest]).exit_code == 0
+    decisions = open_store().q("SELECT detail FROM audit WHERE action='plugin.trust'")
+    assert [json.loads(row["detail"]) for row in decisions] == [
+        {"name": "echo-provider", "path": str(source), "sha256": digest}]
+
+
+def test_legacy_registry_imports_once_and_removed_trust_stays_removed():
+    import json
+
+    from hybriddev.config.settings import data_dir
+    from hybriddev.core.service import open_store
+
+    source = EX / "echo_provider.py"
+    record = {"path": str(source), "sha256": loader.sha256(source)}
+    (data_dir() / "plugins.json").write_text(json.dumps({"echo-provider": record}))
+    assert loader.listing()["echo-provider"]["sha256"] == record["sha256"]
+    assert loader.remove("echo-provider") and not loader.remove("echo-provider")
+    assert not loader.listing()
+    removed = open_store().one("SELECT detail FROM audit WHERE action='plugin.remove'")
+    assert json.loads(removed["detail"]) == {"name": "echo-provider", **record}
+
+
+def test_audit_failure_rolls_back_trust(monkeypatch):
+    from hybriddev.storage.db import Store
+
+    assert not loader.listing()
+    def unavailable(*_):
+        raise RuntimeError("audit unavailable")
+    monkeypatch.setattr(Store, "audit", unavailable)
+    with pytest.raises(RuntimeError, match="audit unavailable"):
+        loader.trust(EX / "echo_provider.py")
+    assert not loader.listing()

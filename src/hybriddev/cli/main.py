@@ -700,20 +700,22 @@ def plugin_list() -> None:
 
 
 @plugin_app.command("install")
-def plugin_install(path: Path, yes: bool = typer.Option(False, "--yes", help="I reviewed this code and trust it")) -> None:
-    """Trust a plugin file. Plugins run in-process with your privileges - read the code first."""
+def plugin_install(path: Path, yes: bool = typer.Option(False, "--yes", help="I reviewed this code and trust it"),
+                   sha256: str | None = typer.Option(None, "--sha256", help="expected digest of reviewed source")) -> None:
+    """Trust a single plugin source file after reviewing its code."""
     from hybriddev.plugins import loader
+    path = path.resolve()
     try:
-        info = loader.inspect(path.resolve())
-    except (loader.PluginError, SyntaxError) as e:
-        out.print(f"[red]{e}[/red]")
+        info = loader.inspect(path)
+        if not yes:
+            typer.echo(f"{info['name']}: {info['description']}\n{path}\nSHA-256 {info['sha256']}")
+            typer.echo("Plugins execute with your account permissions. Review the file, then pass --yes and its --sha256.")
+            raise typer.Exit(EXIT_USAGE)
+        name = loader.trust(path, expected_digest=sha256 if sha256 is not None else info["sha256"])
+    except (loader.PluginError, SyntaxError, OSError) as error:
+        typer.echo(str(error), err=True)
         raise typer.Exit(EXIT_USAGE)
-    if not yes:
-        out.print(f"plugin {info['name']!r}: {info['description']}\n[yellow]It will execute arbitrary Python with your user's permissions.[/yellow] Review {path} and re-run with --yes.")
-        raise typer.Exit(EXIT_USAGE)
-    loader.trust(path)
-    open_store().audit("user", "plugin.trust", f"{info['name']} {loader.sha256(path.resolve())[:12]}")
-    out.print(f"trusted {info['name']}")
+    typer.echo(f"trusted {name}")
 
 
 @plugin_app.command("remove")

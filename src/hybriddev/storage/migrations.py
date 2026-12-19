@@ -48,6 +48,7 @@ MIGRATIONS: list[tuple[int, str]] = [
              symbols TEXT NOT NULL, imports TEXT NOT NULL, PRIMARY KEY(project_id,path),
              FOREIGN KEY(project_id,path) REFERENCES indexed_files(project_id,path) ON DELETE CASCADE);
            UPDATE indexed_files SET sha='' WHERE path LIKE '%.py';"""),
+    (10, """CREATE TABLE trusted_plugins(name TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);"""),
 ]
 LATEST = MIGRATIONS[-1][0]
 

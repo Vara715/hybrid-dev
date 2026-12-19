@@ -12,3 +12,5 @@ Samples: `examples/plugins/echo_provider.py`, `examples/plugins/no_todo_verifier
 `hybrid plugin install FILE --yes` (which records the file path and SHA-256). If the file later changes it is refused until
 re-trusted. Compatibility (API version, `register`) is checked with `ast` without executing the file. A crashing plugin is
 logged and skipped. Third-party plugins should be reviewed like any dependency.
+
+Schema v10 stores each approved plugin's absolute path and full SHA-256 together with its audit decision in SQLite. On first access the current application adopts the legacy plugins.json approvals once. The loader compiles the same source bytes it verified. Preview with `hybrid plugin install FILE`, review the source, then run `hybrid plugin install FILE --yes --sha256 DIGEST`. A repeated identical approval keeps one trust record. Removal also records the revoked identity. Restart running HybridDev processes after changing or removing plugins to discard already-loaded Python code.

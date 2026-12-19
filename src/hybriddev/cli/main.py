@@ -141,7 +141,13 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         profile: Optional[str] = typer.Option(None), mock: bool = typer.Option(False, "--mock", help="use the mock provider only"),
         project: Path = typer.Option(Path(".")), json_out: bool = typer.Option(False, "--json")) -> None:
     """Create a run and execute it until no more progress is possible (waiting states are reported, not hidden)."""
-    from hybriddev.workflows.engine import WorkflowError, commands_in, instantiate, load_workflow
+    from hybriddev.workflows.engine import (
+        REVIEW_COMMANDS_FROM,
+        WorkflowError,
+        commands_in,
+        instantiate,
+        load_workflow,
+    )
     root = project.resolve()
     overrides: dict = {"optimization": {"profile": profile}} if profile else {}
     text = prompt_file.read_text(encoding="utf-8") if prompt_file else prompt
@@ -156,13 +162,13 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             wf, origin = load_workflow(workflow, root)
             vals = _parse_inputs(input_)
             cmds = commands_in(wf, vals)
-            if cmds and origin in ("file", "project") and not trust_commands:
+            if cmds and origin in REVIEW_COMMANDS_FROM and not trust_commands:
                 out.print(f"[yellow]workflow {wf.name!r} comes from an untrusted {origin} and would execute:[/yellow]")
                 for c in cmds:
                     out.print(json.dumps(c), markup=False)
                 out.print("re-run with --trust-commands after reviewing them, or `hybrid workflow import` it")
                 raise typer.Exit(EXIT_USAGE)
-            if cmds and origin in ("file", "project"):
+            if cmds and origin in REVIEW_COMMANDS_FROM:
                 approved_workflow = wf.name
             plan: Plan = instantiate(wf, vals)
             text = text or f"workflow:{wf.name} {vals}"
@@ -326,7 +332,6 @@ def wf_import(file: Path, yes: bool = typer.Option(False, "--yes", help="confirm
         out.print("re-run with --yes to import")
         raise typer.Exit(EXIT_USAGE)
     out.print(f"imported {import_workflow(text).name}")
-    open_store().audit("user", "workflow.import", file.name)
 
 
 @wf_app.command("export")

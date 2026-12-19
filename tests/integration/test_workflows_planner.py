@@ -231,3 +231,17 @@ async def test_planner_times_out_without_repair_calls(store, project):
     with pytest.raises(PlanningUnavailable, match="planning timed out"):
         await plan_with_agent(orch, project, "plan a feature [mock:sleep:30]", "planned")
     assert MockProvider.calls == {"plan-0": 1}
+
+
+def test_user_workflow_approval_is_bound_to_imported_content(project):
+    from hybriddev.core.service import open_store
+    from hybriddev.workflows.engine import user_dir
+
+    original = GOOD.replace('verify: ["{{check}}"]', 'verify: [["python", "-V"]]')
+    import_workflow(original)
+    assert load_workflow("demo", project)[1] == "user"
+    (user_dir() / "demo.yaml").write_text(original.replace('"-V"', '"--version"'))
+    assert load_workflow("demo", project)[1] == "unreviewed-user"
+    result = runner.invoke(cli, ["run", "--workflow", "demo", "--input", "thing=Z", "--project", str(project), "--mock"])
+    assert result.exit_code == 2 and "--trust-commands" in result.output
+    assert not open_store().q("SELECT id FROM runs")

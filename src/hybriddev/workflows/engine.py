@@ -2,8 +2,12 @@
 placeholders are plain {{name}} substitutions (no expressions, no attribute access, no eval)."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import shlex
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,7 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from hybriddev.config.settings import data_dir
 from hybriddev.core.models import Plan
 from hybriddev.core.plan import PlanError, parse_plan
+from hybriddev.core.service import open_store
+from hybriddev.storage.db import Store
 
+REVIEW_COMMANDS_FROM = {"file", "project", "unreviewed-user"}
 BUILTIN_DIR = Path(__file__).parent / "builtin"
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
@@ -172,18 +179,41 @@ def list_workflows(project_root: Path | None = None) -> dict[str, dict[str, Any]
     return found
 
 
-def load_workflow(name_or_path: str, project_root: Path | None = None) -> tuple[Workflow, str]:
-    """Returns (workflow, origin). origin is builtin|user|project|file (file = untrusted ad-hoc path)."""
+def load_workflow(name_or_path: str, project_root: Path | None = None, *, store: Store | None = None) -> tuple[Workflow, str]:
+    """Return a parsed workflow and its execution trust classification."""
     p = Path(name_or_path)
     if p.suffix in (".yaml", ".yml") and p.exists():
         return parse_workflow(p.read_text(encoding="utf-8")), "file"
     info = list_workflows(project_root).get(name_or_path)
     if not info or "error" in info:
         raise WorkflowError(f"unknown workflow {name_or_path!r}" if not info else info["error"])
-    return parse_workflow(Path(info["path"]).read_text(encoding="utf-8")), info["origin"]
+    path = Path(info["path"])
+    source = path.read_bytes()
+    wf = parse_workflow(source.decode("utf-8"))
+    origin = info["origin"]
+    if origin == "user":
+        store = store or open_store()
+        digest = store.meta_get(f"workflow.import/{wf.name}")
+        if path != user_dir() / f"{wf.name}.yaml" or digest != hashlib.sha256(source).hexdigest():
+            origin = "unreviewed-user"
+    return wf, origin
 
 
-def import_workflow(text: str) -> Workflow:
+def import_workflow(text: str, *, store: Store | None = None, actor: str = "user") -> Workflow:
     wf = parse_workflow(text)
-    (user_dir() / f"{wf.name}.yaml").write_text(text, encoding="utf-8")
+    source = text.encode("utf-8")
+    digest = hashlib.sha256(source).hexdigest()
+    store = store or open_store()
+    directory = user_dir()
+    fd, filename = tempfile.mkstemp(dir=directory)
+    temp = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as staging:
+            staging.write(source)
+        with store.tx():
+            os.replace(temp, directory / f"{wf.name}.yaml")
+            store.meta_set(f"workflow.import/{wf.name}", digest)
+            store.audit(actor, "workflow.import", json.dumps({"name": wf.name, "sha256": digest}))
+    finally:
+        temp.unlink(missing_ok=True)
     return wf

@@ -40,3 +40,5 @@ hybrid workflow import FILE [--yes] | export NAME DEST
 importing lists the commands and needs `--yes`. A workflow file given by path, or found in a project's `.hybriddev/workflows/`
 (repository content is untrusted), is refused if it contains commands unless you pass `--trust-commands` after reviewing them.
 The web dashboard enforces the same rules.
+
+Import approval applies to the exact YAML bytes stored in the user workflow directory. HybridDev records the name and SHA-256 in its database. Editing an imported workflow, or using one imported before digest tracking, requires fresh approval before its commands can run. To approve the revision for future runs, review and import that file again.

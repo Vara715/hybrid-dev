@@ -377,26 +377,31 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
             raise HTTPException(422, {"error": str(e)})
         if cmds and not body.confirm_commands:
             return {"imported": False, "needs_confirmation": True, "commands": cmds}
-        wf = import_workflow(body.yaml)
-        store.audit("api-user", "workflow.import", wf.name)
+        wf = import_workflow(body.yaml, store=store, actor="api-user")
         return {"imported": True, "name": wf.name, "commands": cmds}
 
     @app.post("/api/v1/workflows/{name}/run", dependencies=[Depends(auth)], status_code=201)
     def workflow_run(name: str, body: WorkflowRunIn):
-        from hybriddev.workflows.engine import WorkflowError, commands_in, instantiate, load_workflow
+        from hybriddev.workflows.engine import (
+            REVIEW_COMMANDS_FROM,
+            WorkflowError,
+            commands_in,
+            instantiate,
+            load_workflow,
+        )
         root = Path(body.project_root)
         if not root.is_dir():
             raise HTTPException(422, {"error": "project_root is not a directory"})
         try:
-            wf, origin = load_workflow(name, root)
+            wf, origin = load_workflow(name, root, store=store)
             cmds = commands_in(wf, body.inputs)
-            if cmds and origin in ("file", "project") and not body.trust_commands:
+            if cmds and origin in REVIEW_COMMANDS_FROM and not body.trust_commands:
                 raise HTTPException(409, {"error": f"workflow comes from an untrusted {origin} and runs commands", "commands": cmds})
             plan = instantiate(wf, body.inputs)
         except WorkflowError as e:
             raise HTTPException(422, {"error": str(e)})
         check_commands(plan)
-        approved = wf.name if cmds and origin in ("file", "project") else None
+        approved = wf.name if cmds and origin in REVIEW_COMMANDS_FROM else None
         return {"run_id": submit_plan(store, project_config(root), root, f"workflow:{name}", plan, approved_workflow=approved)}
 
     @app.get("/api/v1/plugins", dependencies=[Depends(auth)])

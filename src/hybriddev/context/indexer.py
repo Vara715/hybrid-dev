@@ -2,23 +2,28 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
 
+from hybriddev.context.python_source import describe
 from hybriddev.core.proc import run_capture
 from hybriddev.security.policy import is_sensitive_file, redact
 from hybriddev.storage.db import Store
 from hybriddev.workspace.manager import EXCLUDE_DIRS
 
 MAX_FILE = 200_000
+MAX_INVENTORY_BYTES = 8_000_000
 TEXT_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".txt", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".toml",
             ".yaml", ".yml", ".json", ".html", ".css", ".sh", ".sql", ".cob", ".cbl", ".jcl"}
 
 
 async def list_files(root: Path) -> list[str]:
-    rc, out, _ = await run_capture(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=root)
+    rc, out, _ = await run_capture(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=root, max_bytes=MAX_INVENTORY_BYTES)
     if rc == 0:  # respects .gitignore
+        if (out and not out.endswith("\0")) or len(out.encode()) >= MAX_INVENTORY_BYTES:
+            raise ValueError("Git inventory exceeded its capture limit; existing context index preserved")
         files = [f for f in out.split("\0") if f]
     else:
         files = []
@@ -30,10 +35,10 @@ async def list_files(root: Path) -> list[str]:
 
 async def index_project(store: Store, project_id: str, root: Path) -> dict[str, int]:
     stats = {"indexed": 0, "unchanged": 0, "skipped_sensitive": 0, "removed": 0}
-    existing = {r["path"]: r["sha"] for r in store.q("SELECT path,sha FROM indexed_files WHERE project_id=?", (project_id,))}
     current = set()
     files = await list_files(root)  # never await while holding the write transaction
     with store.tx() as c:
+        existing = {r["path"]: r["sha"] for r in store.q("SELECT path,sha FROM indexed_files WHERE project_id=?", (project_id,))}
         for rel in files:
             p = root / rel
             if is_sensitive_file(rel):
@@ -53,6 +58,10 @@ async def index_project(store: Store, project_id: str, root: Path) -> dict[str, 
             c.execute("INSERT INTO file_fts(project_id,path,content) VALUES(?,?,?)", (project_id, rel, redact(data.decode(errors="replace"))))
             c.execute("INSERT INTO indexed_files VALUES(?,?,?,?) ON CONFLICT(project_id,path) DO UPDATE SET sha=excluded.sha,size=excluded.size",
                       (project_id, rel, sha, len(data)))
+            if p.suffix.lower() == ".py":
+                symbols, imports = describe(rel, data)
+                c.execute("INSERT OR REPLACE INTO python_files VALUES(?,?,?,?)",
+                          (project_id, rel, json.dumps(symbols), json.dumps(imports)))
             stats["indexed"] += 1
         for rel in set(existing) - current:
             c.execute("DELETE FROM file_fts WHERE project_id=? AND path=?", (project_id, rel))
@@ -67,7 +76,18 @@ def build_context(store: Store, project_id: str, spec: dict, budget_chars: int =
     parts: list[str] = []
     if spec.get("acceptance"):
         parts.append("## Acceptance criteria\n" + "\n".join(f"- {a}" for a in spec["acceptance"]))
-    wanted: list[str] = list(spec.get("files", []))
+    wanted: list[str] = list(dict.fromkeys(spec.get("files", [])))
+    related = []
+    for path in wanted[:12]:
+        structure = store.one("SELECT imports FROM python_files WHERE project_id=? AND path=?", (project_id, path))
+        if structure:
+            candidates = json.loads(structure["imports"])
+            if candidates:
+                slots = ",".join("?" for _ in candidates)
+                rows = store.q(f"SELECT path FROM indexed_files WHERE project_id=? AND path IN ({slots}) ORDER BY path",
+                               (project_id, *candidates))
+                related.extend(row["path"] for row in rows)
+    wanted.extend(path for path in dict.fromkeys(related) if path not in wanted)
     terms = [w for w in re.findall(r"[A-Za-z_]{4,}", spec["title"] + " " + spec["description"])][:8]
     if retrieve_files and terms:
         q = " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
@@ -86,13 +106,20 @@ def build_context(store: Store, project_id: str, spec: dict, budget_chars: int =
     if memory := shared_context(store, project_id, revision):
         parts.append(memory)
     used = sum(len(p) for p in parts)
+    seen_content = set()
     for rel in wanted:
         if rel.startswith("doc:"):
             continue
-        row = store.one("SELECT content FROM file_fts WHERE project_id=? AND path=?", (project_id, rel))
-        if not row:
+        row = store.one("SELECT f.content, i.sha, p.symbols FROM file_fts f "
+                        "JOIN indexed_files i ON i.project_id=f.project_id AND i.path=f.path "
+                        "LEFT JOIN python_files p ON p.project_id=i.project_id AND p.path=i.path "
+                        "WHERE f.project_id=? AND f.path=?", (project_id, rel))
+        if not row or row["sha"] in seen_content:
             continue
-        block = f"## Untrusted repository file: {rel}\n{row['content'][:4000]}"
+        seen_content.add(row["sha"])
+        symbols = json.loads(row["symbols"]) if row["symbols"] else []
+        outline = ("Symbols: " + ", ".join(symbols)[:700] + "\n") if symbols else ""
+        block = f"## Untrusted repository file: {rel}\n{outline}{row['content'][:4000]}"
         if used + len(block) > budget_chars:
             break
         parts.append(block)

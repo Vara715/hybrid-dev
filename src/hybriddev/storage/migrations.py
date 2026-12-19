@@ -44,6 +44,10 @@ MIGRATIONS: list[tuple[int, str]] = [
     (8, """ALTER TABLE approvals ADD COLUMN source_branch TEXT;
            ALTER TABLE approvals ADD COLUMN target_branch TEXT;
            ALTER TABLE approvals ADD COLUMN checkpoint TEXT;"""),
+    (9, """CREATE TABLE python_files(project_id TEXT NOT NULL, path TEXT NOT NULL,
+             symbols TEXT NOT NULL, imports TEXT NOT NULL, PRIMARY KEY(project_id,path),
+             FOREIGN KEY(project_id,path) REFERENCES indexed_files(project_id,path) ON DELETE CASCADE);
+           UPDATE indexed_files SET sha='' WHERE path LIKE '%.py';"""),
 ]
 LATEST = MIGRATIONS[-1][0]
 

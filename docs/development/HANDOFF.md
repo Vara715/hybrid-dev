@@ -27,3 +27,5 @@ Run-level pause and unpause now persist in SQLite and are available from CLI and
 Acceptance scenarios A and I now exercise the CLI end to end. Both passed in tests/integration/test_project_acceptance.py with the mock provider and real temporary Git repositories.
 
 Experimental Linux verifier isolation is configurable. Required isolation fails closed for unsupported platforms, missing tools, denied namespace setup and in-process plugin verifiers. The verifier isolation test file passed 2 tests and skipped the real workspace-write probe after Bubblewrap reported a sandbox NETLINK_ROUTE denial. Run that test on a namespace-enabled Linux machine before claiming host isolation acceptance.
+
+Schema v9 caches Python declarations and candidate local imports. Context retrieval resolves paths inside the same project, skips duplicate file contents, invalidates modified and removed entries, and preserves cached files if the Git inventory is truncated. Context, migration and memory tests passed 6 checks. The December 19 resume baseline passed 151 tests with 5 skips.

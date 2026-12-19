@@ -5,8 +5,8 @@ The reference is DEVELOPMENT_PROMPT.md §§38–45. Work from the existing Pytho
 | Phases | Current implementation | Acceptance work |
 | --- | --- | --- |
 | 0–2. Discovery, foundation and providers | Local discovery, SQLite WAL, event store, typed adapters, mocks and provider error handling | Confirm real account execution and model availability on an authorized host. Migrate existing databases compatibly to SQLAlchemy and Alembic. |
-| 3–4. Scheduling, workspaces and verification | Dependency DAG, global scheduling, checkpoints, review and merge approvals | Exercise provider limits during planning and review, explicit verification profiles, baseline comparisons, rollback and crash boundaries. |
-| 5. Context and memory | FTS, redaction, attachment ingestion, scoped memory records | Test native image delivery, revision-aware memory and per-project context retrieval at scale. |
+| 3–4. Scheduling, workspaces and verification | Dependency DAG, global scheduling, checkpoints, review and merge approvals | Validate optional Linux verifier containment and exercise approval boundaries for external actions. Multi-parent integration, checkpoint recovery and process-death tests are in the suite. |
+| 5. Context and memory | FTS, Python declarations and import candidates, redaction, attachments, scoped memory | Test native image delivery, revision-aware memory and per-project context retrieval at scale. |
 | 6. Interfaces | CLI, TUI and React consume shared state through local services, REST and WebSockets | Complete daemon client operations, replanning, session controls and editable web preferences. |
 | 7. Advanced features | Workflows, plugin trust, notifications, routing statistics and SSH tunnel instructions | Browser verifier, expanded metrics, review batching, local budgets and authenticated remote session lifecycle. |
 | 8. Release | Python packaging, bundled frontend, pinned dependencies and CI definitions | Exercise installation, live providers, browser E2E and cross-platform CI before release. |

@@ -109,3 +109,30 @@ Set `verification.isolation: bubblewrap` in the global configuration to require 
 ### Project priorities
 
 Use `hybrid projects --json` to find a project ID, then `hybrid project-priority PROJECT_ID 2` to change its priority. Values range from 0 (highest) through 10. The default is 5. Authenticated clients can PATCH `/api/v1/projects/{project_id}/priority` with `{"priority":2}`. The scheduler first considers how many tasks each project already has running. Among equally loaded projects, a waiting project gains one effective priority point each time another project receives an assignment. This waiting credit persists across scheduler restarts.
+
+### Back up and verify local state
+
+From the active HybridDev environment, choose a fresh destination on storage you control. The database backup uses SQLite's online backup API and includes committed WAL changes. It can contain task inputs, attachments and project memory. Archive each project separately with its Git objects, task branches, uncommitted worktree files and local project configuration. Keep the user configuration and any trusted plugin files alongside the database backup.
+
+The following Linux commands exercise an isolated database recovery. Set the snapshot path to a new file in an existing backup directory.
+
+```sh
+snapshot=/path/to/backup/hybriddev-snapshot.db
+hybrid db backup "$snapshot"
+recovery_dir=$(mktemp -d)
+cp "$snapshot" "$recovery_dir/hybriddev.db"
+HYBRIDDEV_HOME="$recovery_dir" hybrid db version
+HYBRIDDEV_HOME="$recovery_dir" hybrid status --json
+```
+
+Use the restored copy for inspection first. For an operational recovery, stop all schedulers using the original projects, restore their recorded paths and inspect interrupted tasks and pending approvals before starting a scheduler against the recovered database. Multiple databases can refer to the same project paths while having independent scheduler locks. The December 19 mock exercise preserved a successful task and an unapplied merge approval in a schema-v9 backup.
+
+### Troubleshooting stalled work
+
+| Observation | Inspect | Action |
+| --- | --- | --- |
+| A child verified but its approved merge has not applied | Its inherited checkpoints and the recorded target branch | Integrate the approved predecessors into that target. A rejected predecessor keeps its descendants out of the target. |
+| Ready work stays idle | Run pause state, provider discovery, routing explanations, budgets and write scopes | Use `hybrid why TASK_ID` and inspect quota before changing assignments. |
+| An interrupted task has private edits | Its recorded worktree, branch, HEAD and the last verification evidence | Reconcile edits before explicit resume. A detached recovery copy is available for a successful checkpoint. |
+| The live dashboard reconnects repeatedly | Whether the shipped dashboard was rebuilt from current sources and the WebSocket handshake succeeds | Rebuild the dashboard on a registry-connected host. Authenticate the first frame and wait for acknowledgement. |
+| Required verifier isolation fails during namespace setup | The verification result and the host's Bubblewrap capability | Run the check on a namespace-enabled Linux runner. Failed or unavailable checks keep the task from automatic success. |

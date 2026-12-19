@@ -1,4 +1,23 @@
-# Verification on December 18
+# Verification
+
+## December 19 integration milestone
+
+The complete suite passed **157 tests**, with **5 skipped** and one dependency deprecation warning in 87.05 seconds. Run with the repository virtual environment. This restricted host used the temporary selector polling workaround described below.
+
+| Command or exercise | Result |
+| --- | --- |
+| HYBRID_REAL_EXEC=0 HYBRID_REAL_SMOKE=0 python -m pytest -q -rs | 157 passed, 5 skipped |
+| HYBRID_REAL_EXEC=0 HYBRID_REAL_SMOKE=1 python -m pytest -q -rs tests/smoke | 2 discovery tests passed, live inference skipped |
+| python -m pytest -q tests/integration/test_python_context.py tests/unit/test_migrations.py tests/integration/test_memory.py | 6 passed before adding the migration race regression |
+| python -m pytest -q tests/unit/test_migrations.py | 4 passed in each of 15 consecutive runs |
+| python -m pytest -q tests/integration/test_project_priority.py tests/integration/test_orchestrator.py -k 'priority or multi_project or private_fan' | 4 passed, 30 deselected |
+| python -m pytest -q tests/integration/test_verification_gates.py tests/integration/test_review.py | 12 passed |
+| ruff check src | Passed |
+| CLI mock run, db backup, isolated restore, db version, status and SQLite integrity check | Success and pending merge preserved |
+
+Full-suite skips cover the Playwright browser module, real Bubblewrap workspace execution (namespace permission denied), two opt-in provider discovery tests and paid live execution. No subscription inference or package installation was used.
+
+## December 18 baseline
 
 The resumed workspace uses Linux, the repository virtual environment and Python 3.13. The first fail-fast run stopped at the legacy WebSocket token test after 11 passes and one skip. This sandbox blocks asyncio socket-pair wakeups. For in-process tests a temporary sitecustomize bounds selector waits to 20 ms. The application contains no test-environment polling changes.
 

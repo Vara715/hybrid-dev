@@ -20,7 +20,9 @@ The earlier handoff described Antigravity as manual-only, treated predecessor su
 
 ## Partial and outstanding
 
-See TASK_QUEUE.md for work order and KNOWN_ISSUES.md for concrete risks. Major gaps include complete per-run policy enforcement, automatic technology-specific verification with baseline comparison, general rollback, fully daemon-mediated clients, full project/global memory use, richer metrics, editable dashboard settings, browser-verifier tooling, review batching and SQLAlchemy/Alembic adoption. Provider account execution and cross-platform browser acceptance remain unverified.
+Completed milestones include private multi-parent Git integration, immutable merge decisions, run-level pause, per-run execution settings, project priority and waiting credit, manifest check discovery, optional baseline comparison and detached checkpoint recovery through CLI and REST. Python context uses cached declarations and local import candidates. Concurrent upgrades recheck the schema under the SQLite write lock. The current test report gives the environment and acceptance evidence.
+
+Release work remains for central authorization of external actions, complete daemon-mediated clients, dashboard rebuild and browser acceptance, expanded context and memory interfaces, review batching, performance metrics and SQLAlchemy/Alembic adoption. Bubblewrap verifier execution remains experimental until tested on a compatible host. Real provider account execution stays opt-in.
 
 ## Current environment
 

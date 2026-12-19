@@ -41,3 +41,5 @@ hybrid daemon                                   # authenticated API on 127.0.0.1
 "Astra"/"Hydrogen" are not hard-coded; set `providers.<name>.preferred_model` only after verifying identifiers with the provider's own CLI.
 
 See [provider discovery](docs/development/PROVIDER_CAPABILITIES.md), [test results](docs/development/TEST_REPORT.md) and the [implementation queue](docs/development/TASK_QUEUE.md) for the current release evidence.
+
+For the execution path from plan submission to an approved Git merge, see the [architecture guide](docs/development/ARCHITECTURE.md). For database backup, checkpoint recovery and stalled runs, see the [operations guide](docs/user-guide/OPERATIONS.md).

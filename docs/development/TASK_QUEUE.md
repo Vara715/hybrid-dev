@@ -3,8 +3,8 @@
 | Priority | Task and completion evidence | Complexity / risk | Role |
 | --- | --- | --- | --- |
 | Deferred by operator | Exercise both installed CLIs with explicitly authorized real execution in a disposable Git project. Show verified checkpoint, named model or provider default, approval and merged result. Requires provider connectivity and writable provider runtime directories. | High / high | Astra-required |
-| P0 | Private dependency integration, including multiple parents, rejected target integration and conflicting changes, has regression coverage. Continue with host verification isolation and immutable per-run execution settings. | High / high | Astra-required |
-| P0 | Complete per-run execution policy and host verification sandbox. Add pre-existing baseline comparisons, explicit acceptance evidence and safe rollback. | High / high | Astra-required |
+| P0 | Validate Bubblewrap on a namespace-enabled Linux runner with representative project toolchains. The managed host rejects NETLINK_ROUTE during setup. Test the packaged dashboard after a frontend rebuild and cross-device event replay. | High / high | Astra-required |
+| P0 | Bind all approval-required external actions to central policy and audit. Verify enforcement at each implemented executor boundary and keep unsupported actions unavailable. | High / high | Astra-required |
 | P1 | Add incremental replanning and instructions that invalidate existing verification, reviewer batching and durable session handling. | High / high | Astra-required |
 | P1 | Adopt compatible SQLAlchemy/Alembic migrations, test WAL backup/restore, retention, legacy schema and concurrent startup. | High / high | Astra-required |
 | P1 | Finish confirmed quota/usage mapping and local budgets, plus model/category/project-level performance metrics. Test unavailable and unknown signals. | High / medium | Astra-required |

@@ -451,29 +451,19 @@ class Orchestrator:
             with self.store.tx() as c:
                 c.execute("UPDATE attempts SET finished=?, outcome=?, summary=? WHERE id=?", (time.time(), outcome, redact(summary)[-4000:], attempt_id))
 
-    async def _verify_and_finish(self, tid, t, spec, pname, ws, before, started) -> None:
-        run_id = t["run_id"]
-        self.store.transition(tid, S.VERIFYING, "provider finished; verifying (exit status alone is not success)")
-        cfg = effective_config(self.store, run_id, spec, self.cfg)
-        results = await run_verification(spec["verify"], ws.path, cfg.execution.verify_timeout_seconds, cfg.verification.isolation)
-        checked_at = time.time()
+    async def _inspect_workspace(self, tid, ws, before, scope) -> tuple[list[str] | None, list[str]]:
         if ws.mode == "worktree":
             expected_head = self.store.meta_get(f"checkpoint/{tid}") or ws.base_commit
             rc, head, _ = await wsm.git(ws.path, "rev-parse", "HEAD")
             branch_rc, branch, _ = await wsm.git(ws.path, "symbolic-ref", "--short", "HEAD")
             if rc or head.strip() != expected_head or branch_rc or branch.strip() != ws.branch:
-                self.store.transition(tid, S.INTERRUPTED, "workspace revision changed outside checkpoint management",
-                                      lease_owner=None, lease_expires=None)
-                return
+                return None, ["workspace revision changed outside checkpoint management"]
             changed = await wsm.git_changed(ws)
-        elif before is not None:
-            changed = wsm.changed(before, wsm.snapshot(ws.path))
         else:
-            return await self._fail(tid, t, spec, pname, "manual handoff needs an isolated Git workspace",
-                                    "unsupported", None, started)
+            changed = wsm.changed(before, wsm.snapshot(ws.path))
         problems: list[str] = []
         for f in changed:
-            if not in_scope(f, spec["write_scope"]):
+            if not in_scope(f, scope):
                 problems.append(f"out-of-scope change: {f}")
             if is_sensitive_file(f) or ".hybriddev" in Path(f).parts or Path(f).name == "DEVELOPMENT_PROMPT.md" or f.endswith(".log"):
                 problems.append(f"restricted checkpoint path: {f}")
@@ -489,6 +479,22 @@ class Orchestrator:
                             problems.append(f"possible secret in changed file: {f}")
                             break
                         tail = sample[-1024:]
+        return changed, problems
+
+    async def _verify_and_finish(self, tid, t, spec, pname, ws, before, started) -> None:
+        run_id = t["run_id"]
+        self.store.transition(tid, S.VERIFYING, "provider finished; verifying (exit status alone is not success)")
+        cfg = effective_config(self.store, run_id, spec, self.cfg)
+        if ws.mode != "worktree" and before is None:
+            return await self._fail(tid, t, spec, pname, "manual handoff needs an isolated Git workspace",
+                                    "unsupported", None, started)
+        results = []
+        checked_at = time.time()
+        changed, problems = await self._inspect_workspace(tid, ws, before, spec["write_scope"])
+        if not problems and spec["verify"]:
+            results = await run_verification(spec["verify"], ws.path, cfg.execution.verify_timeout_seconds, cfg.verification.isolation)
+            checked_at = time.time()
+            changed, problems = await self._inspect_workspace(tid, ws, before, spec["write_scope"])
         if not results or problems:
             results.append(VerifyResult(["hybrid:workspace-check"], "failed" if problems else "passed",
                                         1 if problems else 0, time.time() - checked_at,
@@ -498,6 +504,9 @@ class Orchestrator:
             for r in results:
                 c.execute("INSERT INTO verification_results(task_id,attempt,command,status,exit_code,duration,output,ts) VALUES(?,?,?,?,?,?,?,?)",
                           (tid, att, json.dumps(r.command), r.status, r.exit_code, r.duration, r.output, time.time()))
+        if changed is None:
+            self.store.transition(tid, S.INTERRUPTED, problems[0], lease_owner=None, lease_expires=None)
+            return
         for r in results:
             if r.status != "passed":
                 base = self.store.one("SELECT status FROM verification_baselines WHERE task_id=? AND revision=? AND command=?",
@@ -542,6 +551,8 @@ class Orchestrator:
         from hybriddev.review.engine import ReviewOutcome, needed, run_review
         cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
         if not needed(cfg, spec):
+            if spec.get("review") == "required":
+                return ReviewOutcome("unavailable", note="this task requires review and automated review is disabled")
             return ReviewOutcome("skipped")
         self.store.transition(tid, S.REVIEWING, "risk-based agent review (deterministic checks already passed)")
         try:

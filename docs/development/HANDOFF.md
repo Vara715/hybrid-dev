@@ -33,3 +33,5 @@ Schema v9 caches Python declarations and candidate local imports. Context retrie
 Competing SQLite connections previously raced while enabling WAL and could both replay the same migration. Migration now rechecks the actual schema under BEGIN IMMEDIATE, takes the pre-upgrade backup under that lock, and retries a busy WAL mode switch. All four migration tests passed in 15 consecutive repetitions with independent connections racing on the same legacy database.
 
 Project priorities are editable through CLI and authenticated REST. The scheduler persists waiting credit with each successful assignment so a busy higher-priority project cannot indefinitely monopolize a single provider slot. The project-priority, multi-project and private fan-in selection passed 4 tests.
+
+Verification now inspects workspace revision, scope and sensitive changes before launching task verifier commands, then inspects their resulting changes again. Explicitly required review falls back to an operator decision when automated review is disabled. The verification-gate and review modules passed 12 tests.

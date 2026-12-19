@@ -213,7 +213,8 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             out.print("not sent; re-run with --allow-sensitive to confirm")
             raise typer.Exit(EXIT_USAGE)
     store = open_store()
-    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs), approved_workflow=approved_workflow)
+    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs), approved_workflow=approved_workflow,
+                      approved_sensitive=frozenset(d.sha256 for d in flagged))
 
     async def go():
         orch = Orchestrator(store, cfg, Registry(cfg))

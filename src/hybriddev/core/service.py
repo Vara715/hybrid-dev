@@ -1,6 +1,7 @@
 """Shared application service used by CLI, API and tests (single place that creates runs)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,12 +19,16 @@ def open_store() -> Store:
 
 
 def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, profile: str | None = None,
-                documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None) -> str:
+                documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None,
+                approved_sensitive: frozenset[str] = frozenset()) -> str:
     from hybriddev.ingest.documents import attach
     from hybriddev.orchestration.router import WEIGHTS
     from hybriddev.orchestration.run_policy import save_settings
 
     validate_tasks(plan.tasks)
+    sensitive = {document.sha256 for document in documents if document.sensitive}
+    if not sensitive.issubset(approved_sensitive):
+        raise ValueError("approval is required for each sensitive attachment")
     selected = profile or cfg.optimization.profile
     if selected not in WEIGHTS:
         raise ValueError(f"unknown routing profile {selected!r}")
@@ -40,10 +45,14 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
                 spec["verify"].extend(argv for argv in required if argv not in spec["verify"])
         store.add_tasks(rid, pid, specs)
         for document in documents:
-            attach(store, pid, rid, document)
+            document_id = attach(store, pid, rid, document)
+            if document.sensitive:
+                store.audit("user", "document.sharing.approved", json.dumps({
+                    "run": rid, "document": document_id, "sha256": document.sha256,
+                    "eligible_providers": sorted(providers),
+                }))
         if approved_workflow:
             import hashlib
-            import json
 
             from hybriddev.security.policy import redact
 

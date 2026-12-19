@@ -96,6 +96,7 @@ class RunIn(BaseModel):
     profile: Literal["balanced", "quality-first", "speed-first", "quota-saving", "manual"] | None = None
     attachments: list[str] = []          # paths INSIDE project_root only
     allow_sensitive: bool = False
+    approved_sensitive_sha256: set[str] | None = None
 
 
 def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator | None = None, run_scheduler: bool = True) -> FastAPI:
@@ -171,10 +172,17 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
                 docs.append(ingest(root / a, min(cfg.ingest.max_file_mb, run_cfg.ingest.max_file_mb), min(cfg.ingest.max_text_chars, run_cfg.ingest.max_text_chars), root=root))
         except IngestError as e:
             raise HTTPException(422, {"error": str(e)})
-        flagged = [d.meta.get("name") for d in docs if d.sensitive]
-        if flagged and not body.allow_sensitive:
-            raise HTTPException(409, {"error": "attachments look sensitive; set allow_sensitive=true to send them to providers", "files": flagged})
-        rid = submit_plan(store, run_cfg, root, body.prompt, plan, body.profile, tuple(docs))
+        flagged = [d for d in docs if d.sensitive]
+        digests = frozenset(d.sha256 for d in flagged)
+        stale = body.approved_sensitive_sha256 is not None and digests != body.approved_sensitive_sha256
+        if stale or (flagged and not body.allow_sensitive):
+            raise HTTPException(409, {
+                "error": "Review these attachment snapshots before authorizing provider access",
+                "files": [d.meta.get("name") for d in flagged],
+                "sensitive_attachments": [{"name": d.meta.get("name"), "sha256": d.sha256} for d in flagged],
+            })
+        rid = submit_plan(store, run_cfg, root, body.prompt, plan, body.profile, tuple(docs),
+                          approved_sensitive=digests)
         return {"run_id": rid}
 
     @app.post("/api/v1/runs/{run_id}/tasks", dependencies=[Depends(auth)], status_code=201)

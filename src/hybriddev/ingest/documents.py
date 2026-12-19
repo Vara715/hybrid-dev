@@ -35,13 +35,13 @@ class Document:
     image: bytes | None = field(default=None, repr=False)
 
 
-def _ocr(path: Path) -> str | None:
+def _ocr(data: bytes) -> str | None:
     exe = shutil.which("tesseract")  # optional local OCR; never a network service
     if not exe:
         return None
     try:
-        r = subprocess.run([exe, str(path), "stdout"], capture_output=True, timeout=60, text=True, encoding="utf-8", errors="replace")
-        return r.stdout.strip() or None if r.returncode == 0 else None
+        r = subprocess.run([exe, "stdin", "stdout"], input=data, capture_output=True, timeout=60)
+        return r.stdout.decode("utf-8", errors="replace").strip() or None if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -59,10 +59,15 @@ def ingest(path: Path, max_mb: int = 20, max_chars: int = 200_000, root: Path | 
             raise IngestError(f"{path} is outside the allowed directory {r}")
     if not real.is_file():
         raise IngestError(f"{path} is not a regular file")
-    size = real.stat().st_size
-    if size > max_mb * 1024 * 1024:
-        raise IngestError(f"{path.name}: {size / 1e6:.1f} MB exceeds the {max_mb} MB limit")
-    data = real.read_bytes()
+    limit = max_mb * 1024 * 1024
+    try:
+        with real.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError as exc:
+        raise IngestError(f"cannot read {path}: {exc}") from exc
+    size = len(data)
+    if size > limit:
+        raise IngestError(f"{path.name}: exceeds the {max_mb} MB limit")
     ext = real.suffix.lower()
     meta: dict = {"name": real.name}
     if ext == ".pdf":
@@ -91,7 +96,7 @@ def ingest(path: Path, max_mb: int = 20, max_chars: int = 200_000, root: Path | 
             parts += [" | ".join(c.text for c in row.cells) for row in tbl.rows]
         text, kind = "\n".join(parts), "docx"
     elif ext in IMAGE_EXT:
-        ocr = _ocr(real)
+        ocr = _ocr(data)
         text, kind = ocr or "", "image"
         meta["ocr"] = bool(ocr)
         meta["note"] = "image attachment; sent natively only to providers that report attachment support" + ("" if ocr else "; no local OCR text available")
@@ -104,11 +109,11 @@ def ingest(path: Path, max_mb: int = 20, max_chars: int = 200_000, root: Path | 
         kind = "markdown" if ext in (".md", ".markdown") else "text"
     else:
         raise IngestError(f"{path.name}: unsupported file type {ext or '(none)'}")
+    sensitive = is_sensitive_file(str(real)) or any(pat.search(text) for pat in SECRET_PATTERNS)
     truncated = len(text) > max_chars
     text = text[:max_chars]
     if truncated:
         meta["truncated_to_chars"] = max_chars
-    sensitive = is_sensitive_file(real.name) or any(pat.search(text) for pat in SECRET_PATTERNS)
     return Document(str(real), kind, hashlib.sha256(data).hexdigest(), size, redact(text), sensitive, meta, data if kind == "image" else None)
 
 

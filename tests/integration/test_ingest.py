@@ -157,3 +157,64 @@ async def test_index_skips_links_outside_root(store, project, tmp_path):
         pytest.skip("symlinks unavailable")
     await index_project(store, store.add_project(project), project)
     assert not store.q("SELECT path FROM file_fts WHERE path='linked.md'")
+
+
+def test_service_requires_digest_approval_for_sensitive_input(store, project):
+    from hybriddev.core.service import plan_for_prompt, submit_plan
+
+    protected = project / ".aws"
+    protected.mkdir()
+    path = protected / "notes.txt"
+    path.write_text("first version")
+    first = ingest(path, root=project)
+    assert first.sensitive
+    path.write_text("second version")
+    second = ingest(path, root=project)
+    cfg, _ = make(store)
+    plan = plan_for_prompt("fix typo")
+    with pytest.raises(ValueError, match="approval"):
+        submit_plan(store, cfg, project, "fix typo", plan, documents=(second,),
+                    approved_sensitive=frozenset({first.sha256}))
+    assert not store.q("SELECT id FROM runs")
+    rid = submit_plan(store, cfg, project, "fix typo", plan, documents=(second,),
+                      approved_sensitive=frozenset({second.sha256}))
+    audit = json.loads(store.one("SELECT detail FROM audit WHERE action='document.sharing.approved'")["detail"])
+    assert audit["run"] == rid and audit["sha256"] == second.sha256
+    assert audit["eligible_providers"] == ["mock"]
+    assert audit["document"] == store.one("SELECT id FROM documents")["id"]
+
+
+def test_image_consent_and_ocr_use_same_snapshot(tmp_path, monkeypatch):
+    from hybriddev.ingest import documents
+
+    img = tmp_path / "input.png"
+    make_png(img)
+    source = img.read_bytes()
+    def read_ocr(data):
+        assert data == source
+        img.write_bytes(b"later version")
+        return "visible text padded to the character limit, followed by password=synthetic-value"
+    monkeypatch.setattr(documents, "_ocr", read_ocr)
+    doc = ingest(img, max_chars=15)
+    assert doc.image == source and doc.sensitive
+    assert "synthetic-value" not in doc.text
+
+
+def test_api_rechecks_reviewed_attachment_digests(store, project):
+    from fastapi.testclient import TestClient
+    from hybriddev.api.app import create_app, load_token
+
+    cfg, orch = make(store)
+    c = TestClient(create_app(store, cfg, orch, run_scheduler=False))
+    headers = {"Authorization": f"Bearer {load_token()}"}
+    path = project / ".env"
+    path.write_text("one")
+    request = {"project_root": str(project), "prompt": "fix typo", "attachments": [".env"]}
+    preview = c.post("/api/v1/runs", json=request, headers=headers)
+    assert preview.status_code == 409
+    request.update(allow_sensitive=True, approved_sensitive_sha256=[preview.json()["detail"]["sensitive_attachments"][0]["sha256"]])
+    path.write_text("two")
+    stale = c.post("/api/v1/runs", json=request, headers=headers)
+    assert stale.status_code == 409 and not store.q("SELECT id FROM runs")
+    request["approved_sensitive_sha256"] = [stale.json()["detail"]["sensitive_attachments"][0]["sha256"]]
+    assert c.post("/api/v1/runs", json=request, headers=headers).status_code == 201

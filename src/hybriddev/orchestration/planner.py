@@ -7,7 +7,9 @@ import asyncio
 import json
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
+from hybriddev.config.settings import Config
 from hybriddev.context.indexer import list_files
 from hybriddev.core.models import Plan
 from hybriddev.core.plan import PlanError, parse_plan_text
@@ -16,6 +18,7 @@ from hybriddev.providers.base import EventKind, ExecutionRequest
 from hybriddev.security.policy import is_sensitive_file, redact
 
 MAX_REPAIRS = 2
+MAX_PLAN_CHARS = 128_000
 
 
 class PlanningUnavailable(Exception):
@@ -38,12 +41,18 @@ REPOSITORY FILES (up to 200):
 """
 
 
-async def plan_with_agent(orch, root: Path, request: str, mode: str) -> Plan:
+async def plan_with_agent(orch, root: Path, request: str, mode: str, *, settings: Config | None = None) -> Plan:
     from hybriddev.orchestration.router import Router  # local import: avoid cycle
     spec = {"complexity": "high", "risk": "low", "category": "planning", "role": "lead"}
+    policy = orch.cfg
+    if settings is not None:
+        from hybriddev.orchestration.run_policy import constrain_settings
+        submitted = {name: pc.model_dump() for name, pc in settings.providers.items() if pc.enabled}
+        policy = constrain_settings(settings, orch.cfg, submitted)
+        spec["provider_policy"] = submitted
     orch.quota.sync()
-    router = Router(orch.cfg, orch.store, orch.quota)
-    d = router.route(spec, orch.caps, {}, orch.cfg.optimization.profile if orch.cfg.optimization.profile != "manual" else "balanced")
+    router = Router(policy, orch.store, orch.quota)
+    d = router.route(spec, orch.caps, {}, policy.optimization.profile if policy.optimization.profile != "manual" else "balanced")
     if d.provider is None:
         raise PlanningUnavailable("; ".join(d.explanation)[:200])
     caps = orch.caps[d.provider]
@@ -53,15 +62,18 @@ async def plan_with_agent(orch, root: Path, request: str, mode: str) -> Plan:
     files = [f for f in await list_files(root) if not is_sensitive_file(f)][:200]
     base = PROMPT.format(schema=json.dumps(Plan.model_json_schema()), mode=mode, request=redact(request), files="\n".join(files))
     prompt, last_err = base, "no output"
-    deadline = asyncio.get_running_loop().time() + orch.cfg.execution.task_timeout_seconds
+    planning_id = f"plan-{uuid4().hex}"
+    deadline = asyncio.get_running_loop().time() + policy.execution.task_timeout_seconds
     for attempt in range(MAX_REPAIRS + 1):
         with tempfile.TemporaryDirectory(prefix="hybrid-plan-") as scratch:
-            req = ExecutionRequest(task_id=f"plan-{attempt}", project_id="planning", workspace=Path(scratch), instructions=prompt,
-                                   model=orch.cfg.providers[d.provider].preferred_model, allowed_scope=[],
-                                   permission_policy="read-only", timeout=orch.cfg.execution.task_timeout_seconds)
+            req = ExecutionRequest(task_id=f"{planning_id}-{attempt}", project_id="planning", workspace=Path(scratch), instructions=prompt,
+                                   model=policy.providers[d.provider].preferred_model,
+                                   reasoning_effort=policy.providers[d.provider].reasoning_effort, allowed_scope=[],
+                                   permission_policy="read-only", timeout=policy.execution.task_timeout_seconds)
             chunks: list[str] = []
+            output_chars = 0
             terminal = None
-            cfg = orch.cfg.providers[d.provider]
+            cfg = policy.providers[d.provider]
             slot = provider_slot(orch.store.path, d.provider, cfg.max_concurrency)
             if slot is None:
                 raise PlanningUnavailable("provider is at its concurrency limit")
@@ -71,6 +83,9 @@ async def plan_with_agent(orch, root: Path, request: str, mode: str) -> Plan:
                 async with asyncio.timeout_at(deadline):
                     async for ev in provider.execute(req):
                         if ev.kind == EventKind.OUTPUT:
+                            output_chars += len(ev.text) + 1
+                            if output_chars > MAX_PLAN_CHARS:
+                                raise PlanningUnavailable(f"{d.provider}: planning output exceeded {MAX_PLAN_CHARS} characters")
                             chunks.append(ev.text)
                         elif ev.kind in (EventKind.COMPLETED, EventKind.FAILED, EventKind.RATE_LIMITED, EventKind.QUOTA_EXHAUSTED, EventKind.AUTH_REQUIRED, EventKind.APPROVAL):
                             terminal = ev

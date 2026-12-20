@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from hybriddev import __version__
 from hybriddev.config.settings import ConfigError, data_dir, load_config
 from hybriddev.core.models import Plan
-from hybriddev.core.plan import PlanError, parse_plan
+from hybriddev.core.plan import PlanError, classify, parse_plan
 from hybriddev.core.proc import run_capture
 from hybriddev.core.service import (
     add_instruction,
@@ -95,6 +95,7 @@ class RunIn(BaseModel):
     plan: dict | None = None
     profile: Literal["balanced", "quality-first", "speed-first", "quota-saving", "manual"] | None = None
     attachments: list[str] = []          # paths INSIDE project_root only
+    ai_plan: bool = True
     allow_sensitive: bool = False
     approved_sensitive_sha256: set[str] | None = None
 
@@ -154,16 +155,18 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
     def runs(limit: int = Query(50, le=200), offset: int = 0):
         return [dict(r) for r in store.q("SELECT * FROM runs ORDER BY created_at DESC LIMIT ? OFFSET ?", (limit, offset))]
 
-    @app.post("/api/v1/runs", dependencies=[Depends(auth)], status_code=201)
-    def create_run(body: RunIn):
+    def prepare_run(body: RunIn):
         root = Path(body.project_root)
         if not root.is_dir():
             raise HTTPException(422, {"error": "project_root is not a directory"})
         try:
-            plan = parse_plan(body.plan) if body.plan else plan_for_prompt(body.prompt)
+            plan = parse_plan(body.plan) if body.plan is not None else None
         except PlanError as e:
             raise HTTPException(422, {"error": str(e)})
-        check_commands(plan)
+        if plan is not None:
+            check_commands(plan)
+        elif not body.prompt.strip():
+            raise HTTPException(422, {"error": "a nonempty prompt or explicit plan is required"})
         run_cfg = project_config(root)
         from hybriddev.ingest.documents import IngestError, ingest
         docs = []
@@ -181,8 +184,30 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
                 "files": [d.meta.get("name") for d in flagged],
                 "sensitive_attachments": [{"name": d.meta.get("name"), "sha256": d.sha256} for d in flagged],
             })
-        rid = submit_plan(store, run_cfg, root, body.prompt, plan, body.profile, tuple(docs),
-                          approved_sensitive=digests)
+        return root, run_cfg, plan, tuple(docs), digests
+
+    @app.post("/api/v1/runs", dependencies=[Depends(auth)], status_code=201)
+    async def create_run(body: RunIn):
+        from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
+
+        root, run_cfg, plan, docs, digests = await asyncio.to_thread(prepare_run, body)
+        if plan is None:
+            mode = classify(body.prompt)
+            if mode == "direct" or not body.ai_plan:
+                plan = plan_for_prompt(body.prompt, mode)
+            else:
+                if body.profile:
+                    run_cfg.optimization.profile = body.profile
+                try:
+                    plan = await plan_with_agent(orch, root, body.prompt, mode, settings=run_cfg)
+                except PlanningUnavailable as exc:
+                    raise HTTPException(409, {"error": "planning_unavailable", "detail": str(exc),
+                                              "options": ["submit a reviewed plan", "set ai_plan=false for one task"]}) from exc
+                if any(task.verify for task in plan.tasks):
+                    raise HTTPException(409, {"error": "verification_review_required", "plan": plan.model_dump(),
+                                              "detail": "Review the proposed argv, then submit the reviewed plan in the plan field."})
+        rid = await asyncio.to_thread(submit_plan, store, run_cfg, root, body.prompt, plan, body.profile, docs,
+                                      approved_sensitive=digests, reviewed_plan_actor="api-user" if body.plan is not None else None)
         return {"run_id": rid}
 
     @app.post("/api/v1/runs/{run_id}/tasks", dependencies=[Depends(auth)], status_code=201)

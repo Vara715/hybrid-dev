@@ -17,14 +17,19 @@ def save_settings(store: Store, run_id: str, cfg: Config) -> None:
 
 def effective_config(store: Store, run_id: str, spec: dict, host: Config) -> Config:
     raw = store.meta_get(f"settings/{run_id}")
-    cfg = Config.model_validate_json(raw) if raw else host.model_copy(deep=True)
+    cfg = Config.model_validate_json(raw) if raw else host
+    return constrain_settings(cfg, host, spec.get("provider_policy"))
+
+
+def constrain_settings(cfg: Config, host: Config, submitted: dict | None) -> Config:
+    """Apply current host ceilings to an independent copy of submitted settings."""
+    cfg = cfg.model_copy(deep=True)
     cfg.optimization.learning_enabled &= host.optimization.learning_enabled
     for name in ("max_parallel_tasks", "max_active_projects", "task_timeout_seconds", "verify_timeout_seconds"):
         setattr(cfg.execution, name, min(getattr(cfg.execution, name), getattr(host.execution, name)))
     if host.verification.isolation == "bubblewrap":
         cfg.verification.isolation = "bubblewrap"
     cfg.providers = {}
-    submitted = spec.get("provider_policy")
     for name, current in host.providers.items():
         if submitted is not None and name not in submitted:
             continue

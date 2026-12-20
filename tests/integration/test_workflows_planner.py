@@ -230,7 +230,8 @@ async def test_planner_times_out_without_repair_calls(store, project):
     await orch.start()
     with pytest.raises(PlanningUnavailable, match="planning timed out"):
         await plan_with_agent(orch, project, "plan a feature [mock:sleep:30]", "planned")
-    assert MockProvider.calls == {"plan-0": 1}
+    (attempt_id, calls), = MockProvider.calls.items()
+    assert attempt_id.startswith("plan-") and attempt_id.endswith("-0") and calls == 1
 
 
 def test_user_workflow_approval_is_bound_to_imported_content(project):

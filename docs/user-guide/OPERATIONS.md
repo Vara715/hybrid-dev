@@ -138,3 +138,7 @@ Use the restored copy for inspection first. For an operational recovery, stop al
 | Required verifier isolation fails during namespace setup | The verification result and the host's Bubblewrap capability | Run the check on a namespace-enabled Linux runner. Failed or unavailable checks keep the task from automatic success. |
 
 Sensitive attachment approval is recorded against the document ID, run, full source digest and eligible providers. For a REST preview, submit without allow_sensitive. A 409 response lists the sensitive attachment names and SHA-256 values. To approve exactly those versions, resubmit with allow_sensitive set to true and approved_sensitive_sha256 set to the list of reviewed hashes. A changed hash returns a new preview before any run is created. CLI interactive confirmation applies to the in-memory input snapshot.
+
+### Planning through REST
+
+POST /api/v1/runs classifies a prompt before dispatch. Direct prompts create a single task. Planned and project requests use the lead planner and the project's provider limits. If the response is HTTP 409 with verification_review_required, inspect the returned plan and submit the reviewed version in the plan field. Submission checks every verifier argv against the host profile and records the approval with the run. Resubmitting an explicit plan avoids a second planning call. If no planner is available, the response explains the constraint. To explicitly request one task, send ai_plan set to false.

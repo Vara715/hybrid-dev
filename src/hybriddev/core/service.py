@@ -20,7 +20,7 @@ def open_store() -> Store:
 
 def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, profile: str | None = None,
                 documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None,
-                approved_sensitive: frozenset[str] = frozenset()) -> str:
+                approved_sensitive: frozenset[str] = frozenset(), reviewed_plan_actor: str | None = None) -> str:
     from hybriddev.ingest.documents import attach
     from hybriddev.orchestration.router import WEIGHTS
     from hybriddev.orchestration.run_policy import save_settings
@@ -51,17 +51,19 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
                     "run": rid, "document": document_id, "sha256": document.sha256,
                     "eligible_providers": sorted(providers),
                 }))
-        if approved_workflow:
+        commands = [argv for task in plan.tasks for argv in task.verify]
+        if approved_workflow or (commands and reviewed_plan_actor):
             import hashlib
 
             from hybriddev.security.policy import redact
 
-            commands = [argv for task in plan.tasks for argv in task.verify]
             encoded = json.dumps(commands, ensure_ascii=False)
-            store.audit("user", "workflow.verification.approved", json.dumps({
-                "run": rid, "workflow": approved_workflow, "commands": redact(encoded),
-                "sha256": hashlib.sha256(encoded.encode()).hexdigest(),
-            }))
+            detail = {"run": rid, "commands": redact(encoded), "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
+            if approved_workflow:
+                detail["workflow"] = approved_workflow
+                store.audit("user", "workflow.verification.approved", json.dumps(detail))
+            else:
+                store.audit(reviewed_plan_actor, "plan.verification.approved", json.dumps(detail))
         store.audit("user", "run.submit", rid)
     return rid
 

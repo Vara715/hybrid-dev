@@ -225,6 +225,8 @@ class Store:
     # ---- approvals ----
     def create_approval(self, run_id: str, task_id: str | None, action: str, risk: str, description: str,
                         *, merge_binding: tuple[str, str, str] | None = None) -> str:
+        from hybriddev.notifications.engine import record
+
         aid = new_id("a_")
         with self.tx() as c:
             c.execute("INSERT INTO approvals(id,run_id,task_id,action,risk,description,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -232,21 +234,24 @@ class Store:
             if merge_binding is not None:
                 c.execute("UPDATE approvals SET source_branch=?,target_branch=?,checkpoint=? WHERE id=?",
                           (*merge_binding, aid))
-        self.emit("approval.required", run_id, task_id, {"approval": aid, "action": action, "risk": risk})
-        from hybriddev.notifications.engine import record
-        record(self, "approval_required", f"Approval required: {action}", description or "", key=f"approval:{aid}")
+            self.emit("approval.required", run_id, task_id, {"approval": aid, "action": action, "risk": risk})
+            record(self, "approval_required", f"Approval required: {action}", description or "", key=f"approval:{aid}")
         return aid
 
     def decide_approval(self, approval_id: str, approve: bool, actor: str = "user") -> None:
+        status = "APPROVED" if approve else "REJECTED"
         with self.tx() as c:
-            r = c.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            r = c.execute("SELECT status,run_id,task_id FROM approvals WHERE id=?", (approval_id,)).fetchone()
             if not r:
                 raise KeyError(approval_id)
+            if r["status"] == status:
+                return
             if r["status"] != "PENDING":
                 raise ValueError(f"approval already {r['status']}")
             c.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=? WHERE id=?",
-                      ("APPROVED" if approve else "REJECTED", actor, time.time(), approval_id))
-        self.audit(actor, "approval.approve" if approve else "approval.reject", approval_id)
+                      (status, actor, time.time(), approval_id))
+            self.audit(actor, "approval.approve" if approve else "approval.reject", approval_id)
+            self.emit("approval.decided", r["run_id"], r["task_id"], {"approval": approval_id, "status": status})
 
     # ---- meta ----
     def meta_set(self, key: str, value: str) -> None:

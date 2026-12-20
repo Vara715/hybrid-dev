@@ -231,6 +231,11 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
     _emit(res, json_out)
     if not json_out:
         out.print(f"run {rid} ({plan.mode} mode): {summary}")
+        if any(state in ("READY", "ASSIGNED", "RUNNING", "VERIFYING", "REVIEWING") for state in summary):
+            out.print(
+                f"[cyan]Run {rid} is active under another scheduler/daemon. "
+                f"Track progress with `hybrid tasks --run {rid}` or `hybrid logs --run {rid}`.[/cyan]"
+            )
     bad = summary.get("FAILED", 0) or summary.get("INTERRUPTED", 0)
     waiting = sum(count for state, count in summary.items() if state != "SUCCEEDED")
     raise typer.Exit(EXIT_FAIL if bad else EXIT_WAITING if waiting else EXIT_OK)
@@ -262,6 +267,7 @@ def _plan_prompt(cfg, root: Path, text: str, ai_plan: bool) -> tuple[Plan, list[
     if mode == "direct" or not ai_plan:
         return plan_for_prompt(text, mode), ([] if mode == "direct" else [f"{mode} request without AI planning: running as a single task"])
     from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
+    typer.echo(f"Planning {mode} request with lead agent...", err=True)
 
     async def go():
         orch = Orchestrator(open_store(), cfg, Registry(cfg))

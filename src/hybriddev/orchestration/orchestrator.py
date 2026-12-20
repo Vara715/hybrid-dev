@@ -254,7 +254,9 @@ class Orchestrator:
                 continue
             if any(scopes_overlap(spec["write_scope"], s) for s in self._active_scopes(t["project_id"], t["id"])):
                 continue  # conflicting write scope: serialize
-            exclude = {t["assigned_provider"]} if t["escalated"] and t["assigned_provider"] else set()
+            exclude = set(json.loads(self.store.meta_get(f"excluded_providers/{t['id']}") or "[]"))
+            if not exclude and t["escalated"] and t["assigned_provider"]:
+                exclude = {t["assigned_provider"]}
             d = Router(cfg, self.store, self.quota).route(spec, self.caps, running_by_provider, self._run_profile(t["run_id"]), exclude)
             last = self.store.one("SELECT provider,explanation FROM routing_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
             explanation = json.dumps(d.explanation)
@@ -364,7 +366,16 @@ class Orchestrator:
             if cfg.verification.baseline:
                 await establish_baseline(self.store, tid, spec["verify"], ws, cfg.execution.verify_timeout_seconds, cfg.verification.isolation)
             before = None if ws.mode == "worktree" else wsm.snapshot(ws.path)
-            instr = spec["description"] + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
+            scope_note = (
+                f"\n\nWorkspace write scope (relative globs; DO NOT create or modify any file outside these patterns, "
+                f"and NEVER write DEVELOPMENT_PROMPT.md, .hybriddev/**, *.log, or secret files): "
+                f"{', '.join(spec['write_scope'])}"
+            )
+            instr = (
+                spec["description"]
+                + scope_note
+                + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
+            )
             req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
                                    model=cfg.providers[provider_name].preferred_model, reasoning_effort=cfg.providers[provider_name].reasoning_effort,
                                    allowed_scope=spec["write_scope"],
@@ -653,6 +664,10 @@ class Orchestrator:
                                   failure_context=ctx, lease_owner=None)
             self.store.transition(tid, S.READY, "retry")
         elif not row["escalated"] and cfg.routing.automatic_fallback:
+            excluded = set(json.loads(self.store.meta_get(f"excluded_providers/{tid}") or "[]"))
+            if pname:
+                excluded.add(pname)
+            self.store.meta_set(f"excluded_providers/{tid}", json.dumps(sorted(excluded)))
             self.store.transition(tid, S.ESCALATED, f"retries exhausted on {pname}; escalating to a different provider",
                                   failure_context=ctx, escalated=1, lease_owner=None)
             self.store.transition(tid, S.READY, "escalated")

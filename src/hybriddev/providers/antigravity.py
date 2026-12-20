@@ -92,7 +92,7 @@ class AntigravityProvider(Provider):
                                 "Gemini API key or ADC authentication overrides.", data={"unsupported": True})
             return
         argv = [exe, "--sandbox", "--mode", "accept-edits", "--disable-slash-commands", "--settings",
-                '{"useG1Credits":false,"toolPermission":"request-review","allowNonWorkspaceAccess":false}', "--output-format", "json"]
+                '{"useG1Credits":false,"toolPermission":"proceed-in-sandbox","allowNonWorkspaceAccess":false}', "--output-format", "json"]
         effort = req.reasoning_effort if "reasoning_effort" in req.model_fields_set else self.cfg.reasoning_effort
         for flag, value in (("--model", req.model), ("--effort", effort), ("--conversation", req.session)):
             if value is None:
@@ -125,6 +125,13 @@ class AntigravityProvider(Provider):
             error = result.get("error")
             message = error if isinstance(error, str) and error else err or "Missing or invalid terminal response."
             yield ProviderEvent(kind=_failure(message), text=redact(message)[-2000:], data={"exit_code": rc})
+            return
+        if not response.strip():
+            yield ProviderEvent(
+                kind=EventKind.FAILED,
+                text="Antigravity returned an empty response (a tool action may have been denied in print mode or the terminal sandbox may be unavailable).",
+                data={"exit_code": rc, "empty_response": True},
+            )
             return
         yield ProviderEvent(kind=EventKind.OUTPUT, text=response)
         usage = result.get("usage")

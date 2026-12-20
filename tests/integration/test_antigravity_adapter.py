@@ -53,6 +53,7 @@ async def test_headless_terminal_status_and_permissions(monkeypatch, tmp_path, s
     assert argv[argv.index("--model") + 1] == req.model
     assert {"--sandbox", "--disable-slash-commands"} <= set(argv)
     assert json.loads(argv[argv.index("--settings") + 1])["useG1Credits"] is False
+    assert json.loads(argv[argv.index("--settings") + 1])["toolPermission"] == "proceed-in-sandbox"
     assert "--dangerously-skip-permissions" not in argv
     assert [event.text for event in events if event.kind == EventKind.OUTPUT] == (["done"] if expected == EventKind.COMPLETED else [])
     readonly = req.model_copy(update={"permission_policy": "read-only"})
@@ -109,3 +110,22 @@ async def test_hybrid_run_routes_isolates_verifies_and_merges(store, project, tm
     await orch.run_until_idle()
     assert (project / "hello.txt").read_text() == "hi from fake codex"
     assert (project / "routine.txt").read_text() == "worker"
+
+
+async def test_empty_success_response_fails_instead_of_silent_noop(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("AGY_ADC_AUTH", raising=False)
+    monkeypatch.setattr(antigravity.shutil, "which", lambda _: "test-agy")
+
+    async def capture(argv, cwd=None, timeout=30):
+        if argv[1:] == ["--version"]:
+            return 0, "test-version", ""
+        if argv[1:] == ["--help"]:
+            return 0, HELP, ""
+        return 0, json.dumps({"status": "SUCCESS", "response": "   "}), ""
+
+    monkeypatch.setattr(antigravity, "run_capture", capture)
+    adapter = antigravity.AntigravityProvider("antigravity", ProviderCfg(executable="test-agy"))
+    req = ExecutionRequest(task_id="t1", project_id="p1", workspace=tmp_path, instructions="edit file", timeout=10)
+    events = [event async for event in adapter.execute(req)]
+    assert events[-1].kind == EventKind.FAILED and events[-1].data.get("empty_response") is True

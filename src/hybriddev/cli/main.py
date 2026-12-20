@@ -614,17 +614,37 @@ def config(show: bool = typer.Option(True)) -> None:
 
 
 @app.command()
-def analytics(reset: bool = typer.Option(False, "--reset-stats"), json_out: bool = typer.Option(False, "--json")) -> None:
+def analytics(reset: bool = typer.Option(False, "--reset-stats"),
+              project: Optional[str] = typer.Option(None, "--project", help="filter metrics to a project ID"),
+              fmt: str = typer.Option("table", "--format", help="output format: table, json, or csv"),
+              json_out: bool = typer.Option(False, "--json")) -> None:
     store = open_store()
     if reset:
         pstats.reset(store)
         out.print("learned statistics reset")
         return
-    rows = [dict(r) for r in store.q("SELECT provider,category,n,ROUND(success*1.0/total,3) AS weighted_success,avg_duration FROM provider_stats")]
+    if fmt not in ("table", "json", "csv"):
+        raise typer.BadParameter("format must be table, json, or csv")
+    if json_out or fmt == "json":
+        _emit(pstats.report(store, project), True)
+        return
+    if fmt == "csv":
+        typer.echo(pstats.to_csv(pstats.report(store, project)), nl=False)
+        return
+    data = pstats.report(store, project)
     t = Table("provider", "category", "n", "weighted verified success", "avg s")
-    for r in rows:
-        t.add_row(r["provider"], r["category"], str(r["n"]), str(r["weighted_success"]), f"{r['avg_duration']:.1f}")
-    _emit(rows, json_out, t)
+    for r in data["provider_stats"]:
+        rate = round(r["success"] / r["total"], 3) if r["total"] else 0.0
+        avg = f"{r['avg_duration']:.1f}" if r["avg_duration"] is not None else "-"
+        t.add_row(r["provider"], r["category"], str(r["n"]), str(rate), avg)
+    out.print(t)
+    if data["per_project"]:
+        pt = Table("project", "tasks", "succeeded", "failed", "retries", "escalations")
+        for p in data["per_project"]:
+            pt.add_row(p["name"], str(p["tasks"] or 0), str(p["succeeded"] or 0), str(p["failed"] or 0),
+                       str(p["retries"] or 0), str(p["escalations"] or 0))
+        out.print(pt)
+    out.print(f"[dim]{data['note']}[/dim]")
 
 
 @memory_app.command("add")

@@ -58,10 +58,10 @@ function Shell({ page, dark, setDark, toast, logout }: { page: string; dark: boo
         {page === "approvals" && <Approvals say={toast.say} />}
         {page === "providers" && <Providers data={prov.data as never} loading={prov.loading} error={prov.error} />}
         {page === "quota" && <Quota />}
-        {page === "analytics" && <Analytics />}
+        {page === "analytics" && <Analytics say={toast.say} />}
         {page === "memory" && <Memory say={toast.say} />}
         {page === "live" && <Live events={events} conn={conn} />}
-        {page === "settings" && <Settings />}
+        {page === "settings" && <Settings say={toast.say} />}
         <div role="status" aria-live="polite" className="fixed bottom-4 right-4 max-w-sm rounded bg-slate-800 px-3 py-2 text-sm text-white shadow" hidden={!toast.msg}>{toast.msg}</div>
       </main>
     </div>

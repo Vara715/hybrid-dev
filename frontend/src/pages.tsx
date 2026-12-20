@@ -197,15 +197,44 @@ export function Quota() {
   );
 }
 
-export function Analytics() {
-  const a = useApi<{ provider_stats: { provider: string; category: string; success: number; total: number; n: number; avg_duration: number | null }[]; attempts: { provider: string; outcome: string | null; n: number }[]; note: string }>("/analytics", 5000);
+export function Analytics({ say }: { say?: Say }) {
+  const a = useApi<{
+    provider_stats: { provider: string; category: string; success: number; total: number; n: number; avg_duration: number | null }[];
+    attempts: { provider: string; outcome: string | null; n: number }[];
+    per_project?: { project_id: string; name: string; tasks: number; succeeded: number; failed: number; retries: number; escalations: number; avg_task_duration: number | null }[];
+    calls_last_24h?: Record<string, number>;
+    note: string;
+  }>("/analytics", 5000);
   const maxN = Math.max(1, ...(a.data?.attempts.map((x) => x.n) ?? [1]));
+  const download = async (format: "json" | "csv") => {
+    try {
+      const token = localStorage.getItem("hybriddev.token") ?? "";
+      const res = await fetch(`/api/v1/analytics?format=${format}`, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `hybriddev-analytics.${format}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      say?.(e instanceof Error ? e.message : String(e));
+    }
+  };
   return (
     <div className="space-y-4">
-      <Card title="Verified success (recency-weighted)">
+      <Card title="Verified success (recency-weighted)" right={<span className="flex gap-2"><Btn onClick={() => void download("json")}>Export JSON</Btn><Btn onClick={() => void download("csv")}>Export CSV</Btn></span>}>
         <State loading={a.loading} error={a.error} empty={!a.data?.provider_stats.length} emptyText="No completed tasks yet — nothing to learn from.">
           <Table head={["Provider", "Category", "Samples", "Weighted success", "Avg duration"]} rows={(a.data?.provider_stats ?? []).map((s) => [s.provider, s.category, s.n,
             `${((s.success / s.total) * 100).toFixed(0)}%`, s.avg_duration ? `${s.avg_duration.toFixed(1)}s` : "—"])} />
+        </State>
+      </Card>
+      <Card title="Per-project metrics">
+        <State loading={a.loading} error={a.error} empty={!a.data?.per_project?.length} emptyText="No registered projects yet.">
+          <Table head={["Project", "Tasks", "Succeeded", "Failed", "Retries", "Escalations", "Avg duration"]} rows={(a.data?.per_project ?? []).map((p) => [
+            p.name, p.tasks ?? 0, p.succeeded ?? 0, p.failed ?? 0, p.retries ?? 0, p.escalations ?? 0,
+            p.avg_task_duration ? `${p.avg_task_duration.toFixed(1)}s` : "—"])} />
         </State>
       </Card>
       <Card title="Attempt outcomes">
@@ -221,14 +250,48 @@ export function Analytics() {
 }
 
 export function Memory({ say }: { say: Say }) {
-  const m = useApi<{ id: string; scope: string; key: string; value: string; created_at: number }[]>("/memory");
+  const m = useApi<{ id: string; scope: string; project_id: string | null; key: string; value: string; include_in_context: number; revision: string | null; created_at: number }[]>("/memory");
+  const projects = useApi<{ id: string; name: string }[]>("/projects");
+  const [scope, setScope] = useState<"global" | "project">("global");
+  const [projectId, setProjectId] = useState("");
+  const [key, setKey] = useState("");
+  const [value, setValue] = useState("");
+  const [share, setShare] = useState(false);
+  const save = async () => {
+    try {
+      await api("/memory", {
+        method: "POST",
+        body: { key, value, scope, project_id: scope === "project" ? projectId || null : null, include_in_context: share },
+      });
+      setKey(""); setValue(""); setShare(false); say("saved memory entry"); m.reload();
+    } catch (e) { say(e instanceof Error ? e.message : String(e)); }
+  };
   return (
-    <Card title="Memory">
-      <State loading={m.loading} error={m.error} empty={!m.data?.length} emptyText="No memory entries. Add one with `hybrid memory add KEY VALUE`.">
-        <Table head={["Scope", "Key", "Value", ""]} rows={(m.data ?? []).map((e) => [e.scope, e.key, e.value,
-          <Btn kind="bad" onClick={async () => { await api(`/memory/${e.id}`, { method: "DELETE" }); say("deleted"); m.reload(); }} label={`Delete ${e.key}`}>Delete</Btn>])} />
-      </State>
-    </Card>
+    <div className="space-y-4">
+      <Card title="Add memory">
+        <form className="grid gap-2 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+          <label className="text-sm">Scope
+            <select aria-label="Memory scope" value={scope} onChange={(e) => setScope(e.target.value as "global" | "project")} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700">
+              <option value="global">global</option><option value="project">project</option></select></label>
+          {scope === "project" && (
+            <label className="text-sm">Project
+              <select aria-label="Memory project" value={projectId} onChange={(e) => setProjectId(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700">
+                <option value="">Select project…</option>{projects.data?.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+          )}
+          <label className="text-sm">Key<input aria-label="Memory key" value={key} onChange={(e) => setKey(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="text-sm">Value<input aria-label="Memory value" value={value} onChange={(e) => setValue(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} /> Include in task context</label>
+          <div><Btn kind="good" onClick={() => void save()} disabled={!key.trim() || !value.trim() || (scope === "project" && !projectId)}>Save memory</Btn></div>
+        </form>
+      </Card>
+      <Card title="Memory">
+        <State loading={m.loading} error={m.error} empty={!m.data?.length} emptyText="No memory entries. Add one above or with `hybrid memory add KEY VALUE`.">
+          <Table head={["Scope", "Key", "Value", "Context", ""]} rows={(m.data ?? []).map((e) => [
+            e.scope, e.key, e.value, e.include_in_context ? "yes" : "local",
+            <Btn kind="bad" onClick={async () => { await api(`/memory/${e.id}`, { method: "DELETE" }); say("deleted"); m.reload(); }} label={`Delete ${e.key}`}>Delete</Btn>])} />
+        </State>
+      </Card>
+    </div>
   );
 }
 
@@ -243,13 +306,39 @@ export function Live({ events, conn }: { events: Ev[]; conn: string }) {
   );
 }
 
-export function Settings() {
+export function Settings({ say }: { say?: Say }) {
   const s = useApi<Record<string, unknown>>("/settings");
-  const p = useApi<{ id: string; name: string; root: string }[]>("/projects");
+  const p = useApi<{ id: string; name: string; root: string; priority: number }[]>("/projects");
+  const [root, setRoot] = useState("");
+  const [name, setName] = useState("");
+  const [priority, setPriority] = useState(5);
+  const register = async () => {
+    try {
+      await api("/projects", { method: "POST", body: { root, name: name.trim() || null, priority } });
+      setRoot(""); setName(""); setPriority(5); say?.("project registered"); p.reload();
+    } catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
+  const setPrio = async (id: string, prio: number) => {
+    try {
+      await api(`/projects/${id}/priority`, { method: "PATCH", body: { priority: prio } });
+      say?.(`updated priority to ${prio}`); p.reload();
+    } catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
   return (
     <div className="space-y-4">
-      <Card title="Projects"><State loading={p.loading} error={p.error} empty={!p.data?.length} emptyText="No projects registered.">
-        <Table head={["Name", "Root"]} rows={(p.data ?? []).map((x) => [x.name, <code>{x.root}</code>])} /></State></Card>
+      <Card title="Projects">
+        <form className="mb-3 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); void register(); }}>
+          <label className="flex-1 text-sm">Directory path<input aria-label="Project directory" value={root} onChange={(e) => setRoot(e.target.value)} placeholder="/path/to/project" className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="text-sm">Name<input aria-label="Project name" value={name} onChange={(e) => setName(e.target.value)} placeholder="(optional)" className="mt-1 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="text-sm">Priority (0–10)<input aria-label="Project priority" type="number" min={0} max={10} value={priority} onChange={(e) => setPriority(Number(e.target.value))} className="mt-1 w-20 rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <Btn kind="good" onClick={() => void register()} disabled={!root.trim()}>Register</Btn>
+        </form>
+        <State loading={p.loading} error={p.error} empty={!p.data?.length} emptyText="No projects registered.">
+          <Table head={["Name", "Priority", "Root"]} rows={(p.data ?? []).map((x) => [
+            x.name,
+            <select aria-label={`Priority for ${x.name}`} value={x.priority} onChange={(e) => void setPrio(x.id, Number(e.target.value))} className="rounded border border-slate-300 bg-transparent px-1 py-0.5 text-sm dark:border-slate-700">
+              {Array.from({ length: 11 }, (_, i) => <option key={i} value={i}>{i}</option>)}</select>,
+            <code>{x.root}</code>])} /></State></Card>
       <Card title="Effective configuration (read-only)">
         <p className="mb-2 text-sm text-slate-500">Edit <code>~/.config/hybriddev/config.yaml</code> (or the platform equivalent) or <code>.hybriddev/config.yaml</code> in a project. Changes are validated when loaded.</p>
         <State loading={s.loading} error={s.error}><pre className="max-h-96 overflow-auto rounded bg-slate-100 p-3 text-xs dark:bg-slate-950">{JSON.stringify(s.data, null, 2)}</pre></State>

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -88,6 +88,20 @@ class WorkflowImportIn(BaseModel):
 
 class ProjectPriority(BaseModel):
     priority: int = Field(strict=True, ge=0, le=10)
+
+
+class ProjectIn(BaseModel):
+    root: str
+    name: str | None = None
+    priority: int = Field(5, strict=True, ge=0, le=10)
+
+
+class MemoryIn(BaseModel):
+    key: str
+    value: str
+    scope: Literal["global", "project"] = "global"
+    project_id: str | None = None
+    include_in_context: bool = False
 
 
 class RunIn(BaseModel):
@@ -320,6 +334,17 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
     def projects():
         return [dict(r) for r in store.q("SELECT * FROM projects ORDER BY name")]
 
+    @app.post("/api/v1/projects", dependencies=[Depends(auth)], status_code=201)
+    def register_project(body: ProjectIn):
+        root = Path(body.root).expanduser()
+        if not root.is_dir():
+            raise HTTPException(422, {"error": "root is not an existing directory"})
+        resolved = root.resolve()
+        pid = store.add_project(resolved, body.name)
+        set_project_priority(store, pid, body.priority)
+        store.audit("api-user", "project.register", json.dumps({"id": pid, "root": str(resolved)}))
+        return dict(store.one("SELECT * FROM projects WHERE id=?", (pid,)))
+
     @app.patch("/api/v1/projects/{project_id}/priority", dependencies=[Depends(auth)])
     def project_priority(project_id: str, body: ProjectPriority):
         try:
@@ -381,14 +406,64 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
         return {"diff": out[:200_000], "note": err if rc else ""}
 
     @app.get("/api/v1/analytics", dependencies=[Depends(auth)])
-    def analytics():
-        return {"provider_stats": [dict(r) for r in store.q("SELECT * FROM provider_stats")],
-                "attempts": [dict(r) for r in store.q("SELECT provider, outcome, COUNT(*) n FROM attempts GROUP BY provider, outcome")],
-                "note": "estimates derived from locally observed, verified outcomes only"}
+    def analytics(project_id: str | None = None, format: Literal["json", "csv"] = "json"):
+        from hybriddev.analytics import stats as pstats
+
+        data = pstats.report(store, project_id)
+        if format == "csv":
+            return Response(
+                content=pstats.to_csv(data),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="hybriddev-analytics.csv"'},
+            )
+        return data
 
     @app.get("/api/v1/memory", dependencies=[Depends(auth)])
-    def memory():
-        return [dict(r) for r in store.q("SELECT * FROM memory_entries ORDER BY created_at DESC")]
+    def memory(scope: Literal["global", "project"] | None = None, project_id: str | None = None):
+        sql = (
+            "SELECT m.*, COALESCE(c.include_in_context, 0) AS include_in_context, c.revision, c.updated_at "
+            "FROM memory_entries m LEFT JOIN memory_context c ON c.entry_id=m.id WHERE 1=1"
+        )
+        args: list = []
+        if scope:
+            sql += " AND m.scope=?"
+            args.append(scope)
+        if project_id:
+            sql += " AND m.project_id=?"
+            args.append(project_id)
+        return [dict(r) for r in store.q(sql + " ORDER BY m.created_at DESC", args)]
+
+    @app.post("/api/v1/memory", dependencies=[Depends(auth)], status_code=201)
+    async def memory_create(body: MemoryIn):
+        from hybriddev.memory.entries import save
+
+        try:
+            entry_id = await save(store, body.key, body.value, body.scope, body.project_id, "api-user", body.include_in_context)
+        except ValueError as exc:
+            raise HTTPException(422, {"error": str(exc)}) from exc
+        row = store.one(
+            "SELECT m.*, COALESCE(c.include_in_context, 0) AS include_in_context, c.revision, c.updated_at "
+            "FROM memory_entries m LEFT JOIN memory_context c ON c.entry_id=m.id WHERE m.id=?",
+            (entry_id,),
+        )
+        return dict(row)
+
+    @app.put("/api/v1/memory/{entry_id}", dependencies=[Depends(auth)])
+    async def memory_update(entry_id: str, body: MemoryIn):
+        from hybriddev.memory.entries import save
+
+        try:
+            await save(store, body.key, body.value, body.scope, body.project_id, "api-user", body.include_in_context, entry_id)
+        except KeyError:
+            raise HTTPException(404, {"error": "unknown memory entry"})
+        except ValueError as exc:
+            raise HTTPException(422, {"error": str(exc)}) from exc
+        row = store.one(
+            "SELECT m.*, COALESCE(c.include_in_context, 0) AS include_in_context, c.revision, c.updated_at "
+            "FROM memory_entries m LEFT JOIN memory_context c ON c.entry_id=m.id WHERE m.id=?",
+            (entry_id,),
+        )
+        return dict(row)
 
     @app.delete("/api/v1/memory/{entry_id}", dependencies=[Depends(auth)])
     def memory_delete(entry_id: str):

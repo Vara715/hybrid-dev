@@ -1,5 +1,22 @@
 # Verification
 
+## December 20 hardening, P1 API/CLI, and frontend rebuild
+
+Environment: Arch Linux host, `.venv/bin/python` (Python 3.13), Node `v26.14.0`, npm `12.2.3`. No live provider inference was run.
+
+| Command | Result |
+| --- | --- |
+| `.venv/bin/ruff check src tests/integration/test_analytics_api_memory.py tests/integration/test_symlink_policy.py` | Passed |
+| `.venv/bin/python -m pytest -q tests/integration/test_symlink_policy.py tests/integration/test_ingest.py tests/integration/test_discovered_checks.py tests/integration/test_checkpoint_restore.py tests/integration/test_workflows_planner.py tests/integration/test_api_cli.py` | 46 passed |
+| `.venv/bin/python -m pytest -q tests/integration/test_analytics_api_memory.py tests/integration/test_api_cli.py tests/integration/test_api_auth.py tests/integration/test_memory.py` | 15 passed (after updating `test_analytics_report_csv_and_cli` to use `open_store()`) |
+| `npm --prefix frontend ci` | Passed (166 packages installed; npm reported 6 audit advisories and blocked `esbuild` postinstall script, build still succeeded) |
+| `npm --prefix frontend test` | Passed (3/3 Vitest tests) |
+| `npm --prefix frontend run build` | Passed (`tsc --noEmit && vite build`, output written to `src/hybriddev/web/`) |
+| `.venv/bin/python -m pytest -q -rs` | **180 passed, 4 skipped, 1 failed** in 44.66s (1 Starlette deprecation warning) |
+
+Skips: Playwright (`tests/e2e/test_dashboard.py`: `playwright` not installed in `.venv`) and 3 opt-in smoke tests (`HYBRID_REAL_SMOKE=1` / `HYBRID_REAL_EXEC=1`).
+Failure: `tests/integration/test_verifier_isolation.py::test_real_bubblewrap_verifier_when_namespaces_are_available` failed inside the nested sandbox with `bwrap: Creating new namespace failed: Function not implemented` (`ENOSYS`). The test was intentionally left unmodified.
+
 ## December 20 workflow confirmation
 
 With the same environment as below, `.venv/bin/python -m pytest -q tests/integration/test_api_cli.py tests/integration/test_workflows_planner.py` passed 28 tests. The CLI and REST regressions modify the project workflow between preview and confirmation, verify that zero runs were submitted, then check the successful approval audit. Dashboard source changes await the documented frontend build and browser test.

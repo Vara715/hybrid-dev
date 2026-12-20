@@ -104,3 +104,18 @@ def test_saved_plan_snapshot_and_retry_uncascades_dependents(project):
     headers = {"Authorization": f"Bearer {load_token()}"}
     assert client.post(f"/api/v1/tasks/{ids['unrelated']}/retry", headers=headers).status_code == 200
     assert store.task(ids["unrelated"])["state"] == "READY"
+
+
+def test_failure_excerpt_prefers_real_error_over_deprecation_warnings():
+    from hybriddev.orchestration.orchestrator import Orchestrator
+
+    noisy = (
+        "Running 2 tests\n"
+        "  Error: browserType.launch: Executable doesn't exist at /cache/chromium\n"
+        "  Please run: pnpm exec playwright install\n"
+        + "(node:123) [DEP0205] DeprecationWarning: module.register() is deprecated\n"
+        + "(Use `node --trace-deprecation ...` to show where the warning was created)\n"
+    )
+    excerpt = Orchestrator._failure_excerpt(noisy, limit=200)
+    assert "Executable doesn't exist" in excerpt
+    assert "DeprecationWarning" not in excerpt

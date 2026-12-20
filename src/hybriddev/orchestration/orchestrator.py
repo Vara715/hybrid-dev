@@ -486,6 +486,23 @@ class Orchestrator:
                 c.execute("UPDATE attempts SET finished=?, outcome=?, summary=? WHERE id=?", (time.time(), outcome, redact(summary)[-4000:], attempt_id))
 
     @staticmethod
+    def _failure_excerpt(output: str, limit: int = 800) -> str:
+        import re
+
+        lines = [
+            line for line in output.splitlines()
+            if "DeprecationWarning:" not in line and "--trace-deprecation" not in line
+        ]
+        cleaned = "\n".join(lines).strip() or output.strip()
+        if len(cleaned) <= limit:
+            return cleaned
+        err_re = re.compile(r"Error:|AssertionError|Executable doesn't exist|Errno|No such file|Cannot find|FAILED")
+        for idx, line in enumerate(lines):
+            if err_re.search(line):
+                return "\n".join(lines[idx:])[:limit]
+        return cleaned[-limit:]
+
+    @staticmethod
     def _is_benign_npmrc(path: Path) -> bool:
         import re
 
@@ -574,7 +591,7 @@ class Orchestrator:
                 base = self.store.one("SELECT status FROM verification_baselines WHERE task_id=? AND revision=? AND command=?",
                                       (tid, ws.base_commit, json.dumps(r.command)))
                 origin = "failed on the base revision" if base and base["status"] == "failed" else "regression from passing baseline" if base and base["status"] == "passed" else "baseline unconfirmed"
-                problems.append(f"verification {r.status} ({origin}): {' '.join(r.command)} -> {r.output[-300:]}")
+                problems.append(f"verification {r.status} ({origin}): {' '.join(r.command)} -> {self._failure_excerpt(r.output)}")
         if problems:
             return await self._fail(tid, t, spec, pname, "\n".join(problems), "verification", None, started)
         sha = await wsm.checkpoint(ws, f"hybrid: {spec['title']}")

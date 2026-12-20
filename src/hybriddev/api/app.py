@@ -570,7 +570,26 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
 
     @app.get("/api/v1/settings", dependencies=[Depends(auth)])
     def settings():
-        return cfg.model_dump()  # read-only view; edit config files (changes are validated at load)
+        return cfg.model_dump()
+
+    @app.patch("/api/v1/settings", dependencies=[Depends(auth)])
+    def update_settings(body: dict):
+        from hybriddev.config.settings import SAFE_PREFERENCE_FIELDS, save_safe_preferences
+
+        try:
+            updated = save_safe_preferences(body)
+        except (ConfigError, ValueError) as exc:
+            raise HTTPException(422, {"error": str(exc)}) from exc
+        for section, keys in SAFE_PREFERENCE_FIELDS.items():
+            if section in body:
+                target = getattr(cfg, section)
+                source = getattr(updated, section)
+                for key in keys:
+                    if key in body[section]:
+                        setattr(target, key, getattr(source, key))
+        store.audit("api-user", "settings.update", json.dumps(body, sort_keys=True))
+        store.emit("settings.updated", None, None, {"sections": sorted(body)})
+        return cfg.model_dump()
 
     @app.websocket("/api/v1/ws")
     async def ws(sock: WebSocket, after: int = 0, run_id: str | None = None):

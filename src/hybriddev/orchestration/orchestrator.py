@@ -39,6 +39,8 @@ class Orchestrator:
         self._cooling: set[str] = set()
         self._scheduler_lock = SchedulerLock(store.path)
         self._tick_mutex = asyncio.Lock()
+        self._pending_reviews: list[tuple[str, str, str, dict, object, list[str], str, int, Config, asyncio.Future]] = []
+        self._review_flush_task: asyncio.Task | None = None
 
     # ---------- lifecycle ----------
     async def start(self) -> None:
@@ -106,6 +108,12 @@ class Orchestrator:
 
     async def shutdown(self, timeout: float = 10.0) -> None:
         """Stop active executors cleanly. Their tasks become INTERRUPTED and must be reconciled via `hybrid resume`."""
+        if self._review_flush_task and not self._review_flush_task.done():
+            self._review_flush_task.cancel()
+        while self._pending_reviews:
+            item = self._pending_reviews.pop()
+            if not item[-1].done():
+                item[-1].cancel()
         ats = list(self._running.values())
         for at in ats:
             at.cancel()
@@ -556,18 +564,60 @@ class Orchestrator:
             self._complete_verified(tid, t, result, "verified")
 
     async def _review(self, tid, t, spec, ws, changed, pname):
-        from hybriddev.review.engine import ReviewOutcome, needed, run_review
+        from hybriddev.review.engine import ReviewOutcome, needed
         cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
         if not needed(cfg, spec):
             if spec.get("review") == "required":
                 return ReviewOutcome("unavailable", note="this task requires review and automated review is disabled")
             return ReviewOutcome("skipped")
         self.store.transition(tid, S.REVIEWING, "risk-based agent review (deterministic checks already passed)")
+        attempt = self.store.task(tid)["attempts"]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        policy_key = json.dumps(spec.get("provider_policy"), sort_keys=True)
+        self._pending_reviews.append((t["run_id"], policy_key, tid, spec, ws, changed, pname, attempt, cfg, fut))
+        if self._review_flush_task is None or self._review_flush_task.done():
+            self._review_flush_task = asyncio.create_task(self._drain_reviews(defer=True))
         try:
             async with asyncio.timeout(cfg.execution.task_timeout_seconds):
-                return await run_review(self, cfg, tid, spec, ws, changed, pname, self.store.task(tid)["attempts"], self._run_profile(t["run_id"]))
+                return await fut
         except TimeoutError:
             return ReviewOutcome("unavailable", note="review timed out")
+
+    async def _drain_reviews(self, *, defer: bool = False) -> None:
+        from hybriddev.review.engine import ReviewOutcome, run_review_batch
+
+        if defer:
+            await asyncio.sleep(0)
+            if self._pending_reviews:
+                active_runs = {item[0] for item in self._pending_reviews}
+                if any(
+                    tid in self._running and self.store.task(tid)["run_id"] in active_runs
+                    and self.store.task(tid)["state"] == S.VERIFYING.value
+                    for tid in list(self._running)
+                    if tid not in {item[2] for item in self._pending_reviews}
+                ):
+                    await asyncio.sleep(0.05)
+        while self._pending_reviews:
+            pending = self._pending_reviews
+            self._pending_reviews = []
+            groups: dict[tuple[str, str], list] = {}
+            for entry in pending:
+                run_id, policy_key, *_, fut = entry
+                if fut.done():
+                    continue
+                groups.setdefault((run_id, policy_key), []).append(entry)
+            for (run_id, _), entries in groups.items():
+                run_cfg = entries[0][8]
+                items = [(e[2], e[3], e[4], e[5], e[6], e[7]) for e in entries]
+                try:
+                    outcomes = await run_review_batch(self, run_cfg, items, self._run_profile(run_id))
+                except Exception as exc:
+                    outcomes = {e[2]: ReviewOutcome("unavailable", note=f"review failed: {exc!r}"[:200]) for e in entries}
+                for entry in entries:
+                    tid, fut = entry[2], entry[9]
+                    if not fut.done():
+                        fut.set_result(outcomes.get(tid, ReviewOutcome("unavailable", note="missing review result")))
 
     def _complete_verified(self, tid, task, result, reason: str) -> None:
         with self.store.tx():

@@ -1,5 +1,17 @@
 # Verification
 
+## December 20 auto-batch review, safe preferences API, CLI polish, and dashboard rebuild
+
+| Command | Result |
+| --- | --- |
+| `.venv/bin/ruff check src tests/integration/test_auto_batch_and_settings.py` | Passed |
+| `npm --prefix frontend test` | Passed (3/3 Vitest tests) |
+| `npm --prefix frontend run build` | Passed (`tsc --noEmit && vite build`, output written to `src/hybriddev/web/`) |
+| `.venv/bin/python -m pytest -q -rs` | **185 passed, 4 skipped, 1 failed** in 42.36s (1 Starlette deprecation warning) |
+
+Skips: Playwright (`playwright` not installed in `.venv`) and 3 opt-in smoke tests (`HYBRID_REAL_SMOKE=1` / `HYBRID_REAL_EXEC=1`).
+Failure: `tests/integration/test_verifier_isolation.py::test_real_bubblewrap_verifier_when_namespaces_are_available` failed inside the nested sandbox with `bwrap: Creating new namespace failed: Function not implemented` (`ENOSYS`).
+
 ## December 20 replanning, retention, and batch review
 
 | Command | Result |

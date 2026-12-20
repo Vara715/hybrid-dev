@@ -207,6 +207,48 @@ def _project_layer(project_root: Path, global_cfg: dict) -> dict:
     return local
 
 
+SAFE_PREFERENCE_FIELDS: dict[str, set[str]] = {
+    "optimization": {"profile", "learning_enabled"},
+    "routing": {"preferred_lead", "preferred_worker", "automatic_fallback"},
+    "notifications": {"desktop", "dedupe_window_seconds"},
+}
+
+
+def save_safe_preferences(updates: dict[str, Any]) -> Config:
+    """Persist only allowlisted non-security runtime preferences atomically to the global config file."""
+    import tempfile
+
+    if not isinstance(updates, dict) or not updates:
+        raise ConfigError("provide at least one preference section to update")
+    for section, values in updates.items():
+        allowed = SAFE_PREFERENCE_FIELDS.get(section)
+        if allowed is None:
+            raise ConfigError(f"section {section!r} must be edited directly in {global_config_path()}")
+        if not isinstance(values, dict) or not values:
+            raise ConfigError(f"section {section!r} must be a non-empty mapping")
+        disallowed = set(values) - allowed
+        if disallowed:
+            raise ConfigError(f"key(s) {sorted(disallowed)} in {section!r} must be edited directly in {global_config_path()}")
+
+    path = global_config_path()
+    if path.is_symlink() or (path.parent.exists() and path.parent.is_symlink()):
+        raise ConfigError(f"global config path must not be a symbolic link: {path}")
+    existing = _read(path)
+    merged_file = _merge(existing, updates)
+    validated = Config.model_validate(_merge(Config().model_dump(), merged_file))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = yaml.safe_dump(merged_file, sort_keys=False)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config-")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(rendered)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return validated
+
+
 def load_config(project_root: Path | None = None, overrides: dict[str, Any] | None = None,
                 *, base: Config | None = None) -> Config:
     raw = base.model_dump() if base is not None else _merge(Config().model_dump(), _read(global_config_path()))

@@ -307,11 +307,48 @@ export function Live({ events, conn }: { events: Ev[]; conn: string }) {
 }
 
 export function Settings({ say }: { say?: Say }) {
-  const s = useApi<Record<string, unknown>>("/settings");
+  const s = useApi<{
+    optimization?: { profile: string; learning_enabled: boolean };
+    routing?: { preferred_lead: string; preferred_worker: string; automatic_fallback: boolean };
+    notifications?: { desktop: boolean; dedupe_window_seconds: number };
+    [k: string]: unknown;
+  }>("/settings");
   const p = useApi<{ id: string; name: string; root: string; priority: number }[]>("/projects");
   const [root, setRoot] = useState("");
   const [name, setName] = useState("");
   const [priority, setPriority] = useState(5);
+  const [profile, setProfile] = useState("balanced");
+  const [lead, setLead] = useState("codex");
+  const [worker, setWorker] = useState("antigravity");
+  const [learning, setLearning] = useState(true);
+  const [fallback, setFallback] = useState(true);
+  const [desktopNotif, setDesktopNotif] = useState(false);
+  useEffect(() => {
+    if (!s.data) return;
+    if (s.data.optimization) {
+      setProfile(s.data.optimization.profile);
+      setLearning(s.data.optimization.learning_enabled);
+    }
+    if (s.data.routing) {
+      setLead(s.data.routing.preferred_lead);
+      setWorker(s.data.routing.preferred_worker);
+      setFallback(s.data.routing.automatic_fallback);
+    }
+    if (s.data.notifications) setDesktopNotif(s.data.notifications.desktop);
+  }, [s.data]);
+  const savePrefs = async () => {
+    try {
+      await api("/settings", {
+        method: "PATCH",
+        body: {
+          optimization: { profile, learning_enabled: learning },
+          routing: { preferred_lead: lead.trim(), preferred_worker: worker.trim(), automatic_fallback: fallback },
+          notifications: { desktop: desktopNotif },
+        },
+      });
+      say?.("preferences saved"); s.reload();
+    } catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
   const register = async () => {
     try {
       await api("/projects", { method: "POST", body: { root, name: name.trim() || null, priority } });
@@ -326,6 +363,20 @@ export function Settings({ say }: { say?: Say }) {
   };
   return (
     <div className="space-y-4">
+      <Card title="Runtime preferences">
+        <form className="grid gap-3 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); void savePrefs(); }}>
+          <label className="text-sm">Optimization profile
+            <select aria-label="Optimization profile" value={profile} onChange={(e) => setProfile(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700">
+              {["balanced", "quality-first", "speed-first", "quota-saving", "manual"].map((v) => <option key={v} value={v}>{v}</option>)}</select></label>
+          <label className="text-sm">Preferred lead<input aria-label="Preferred lead" value={lead} onChange={(e) => setLead(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="text-sm">Preferred worker<input aria-label="Preferred worker" value={worker} onChange={(e) => setWorker(e.target.value)} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={learning} onChange={(e) => setLearning(e.target.checked)} /> Adaptive learning</label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={fallback} onChange={(e) => setFallback(e.target.checked)} /> Automatic fallback</label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={desktopNotif} onChange={(e) => setDesktopNotif(e.target.checked)} /> Desktop notifications</label>
+          <div><Btn kind="good" onClick={() => void savePrefs()}>Save preferences</Btn></div>
+        </form>
+        <p className="mt-2 text-xs text-slate-500">Security, budget, server, provider executables, and verification profiles remain config-file-only.</p>
+      </Card>
       <Card title="Projects">
         <form className="mb-3 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); void register(); }}>
           <label className="flex-1 text-sm">Directory path<input aria-label="Project directory" value={root} onChange={(e) => setRoot(e.target.value)} placeholder="/path/to/project" className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>

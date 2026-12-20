@@ -353,14 +353,37 @@ def wf_export(name: str, dest: Path) -> None:
 @app.command()
 def status(json_out: bool = typer.Option(False, "--json")) -> None:
     store = open_store()
-    rows = store.q("SELECT r.id, p.name, r.mode, r.profile, r.created_at FROM runs r JOIN projects p ON p.id=r.project_id ORDER BY r.created_at DESC LIMIT 20")
+    rows = store.q("SELECT r.id, p.name, r.mode, r.profile, r.state, r.created_at FROM runs r JOIN projects p ON p.id=r.project_id ORDER BY r.created_at DESC LIMIT 20")
     data = []
     for r in rows:
         c = {x["state"]: x["n"] for x in store.q("SELECT state, COUNT(*) n FROM tasks WHERE run_id=? GROUP BY state", (r["id"],))}
-        data.append({"run": r["id"], "project": r["name"], "mode": r["mode"], "profile": r["profile"], "tasks": c})
-    t = Table("run", "project", "mode", "profile", "tasks")
+        data.append({"run": r["id"], "project": r["name"], "mode": r["mode"], "profile": r["profile"], "state": r["state"], "tasks": c})
+    t = Table("run", "project", "mode", "profile", "state", "tasks")
     for d in data:
-        t.add_row(d["run"], d["project"], d["mode"], d["profile"], str(d["tasks"]))
+        t.add_row(d["run"], d["project"], d["mode"], d["profile"], d["state"], str(d["tasks"]))
+    _emit(data, json_out, t)
+
+
+@app.command()
+def runs(project: Optional[str] = typer.Option(None, "--project", help="filter by project ID"),
+         limit: int = typer.Option(50, "--limit", min=1, max=500),
+         json_out: bool = typer.Option(False, "--json")) -> None:
+    """List runs with state and task summary counts."""
+    store = open_store()
+    sql = "SELECT r.id, r.project_id, p.name, r.prompt, r.mode, r.profile, r.state, r.created_at FROM runs r JOIN projects p ON p.id=r.project_id"
+    args: tuple = (limit,)
+    if project:
+        sql += " WHERE r.project_id=?"
+        args = (project, limit)
+    rows = store.q(sql + " ORDER BY r.created_at DESC LIMIT ?", args)
+    data = []
+    for r in rows:
+        counts = {x["state"]: x["n"] for x in store.q("SELECT state, COUNT(*) n FROM tasks WHERE run_id=? GROUP BY state", (r["id"],))}
+        data.append({"id": r["id"], "project_id": r["project_id"], "project": r["name"], "mode": r["mode"],
+                     "profile": r["profile"], "state": r["state"], "tasks": counts, "prompt": r["prompt"]})
+    t = Table("run", "project", "state", "mode", "tasks", "prompt")
+    for d in data:
+        t.add_row(d["id"], d["project"], d["state"], d["mode"], str(d["tasks"]), (d["prompt"] or "")[:50])
     _emit(data, json_out, t)
 
 
@@ -655,9 +678,21 @@ def logs(run_id: str | None = typer.Option(None, "--run"), after: int = 0, limit
 
 
 @app.command()
-def config(show: bool = typer.Option(True)) -> None:
-    """Print the effective, validated configuration."""
-    print(_cfg().model_dump_json(indent=2))
+def config(show: bool = typer.Option(True),
+           validate: bool = typer.Option(False, "--validate", help="validate global (and optional project) config and exit"),
+           path: bool = typer.Option(False, "--path", help="print resolved global config and data paths"),
+           project: Optional[Path] = typer.Option(None, "--project", help="project directory to include when loading/validating")) -> None:
+    """Print or validate the effective configuration."""
+    from hybriddev.config.settings import global_config_path
+
+    if path:
+        print(json.dumps({"config_path": str(global_config_path()), "data_dir": str(data_dir())}, indent=2))
+        return
+    cfg = _cfg(project.resolve() if project else None)
+    if validate:
+        out.print("config ok")
+        return
+    print(cfg.model_dump_json(indent=2))
 
 
 @app.command()

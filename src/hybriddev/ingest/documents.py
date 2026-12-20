@@ -47,23 +47,27 @@ def _ocr(data: bytes) -> str | None:
 
 
 def ingest(path: Path, max_mb: int = 20, max_chars: int = 200_000, root: Path | None = None) -> Document:
-    """Parse one file. If `root` is given, the file must live inside it (symlinks resolved)."""
+    """Parse one file. If `root` is given, the file must live inside it without traversing symlinks."""
+    from hybriddev.security.policy import PathViolation, ensure_no_symlink_inside, read_bytes_no_follow
+
     p = path.expanduser()
     try:
-        real = p.resolve(strict=True)
+        if root is not None:
+            real = ensure_no_symlink_inside(root, p)
+            if not real.exists():
+                raise FileNotFoundError(p)
+        else:
+            real = p.resolve(strict=True)
+    except PathViolation as e:
+        raise IngestError(str(e)) from e
     except (FileNotFoundError, OSError) as e:
         raise IngestError(f"cannot read {path}: {e}") from e
-    if root is not None:
-        r = root.resolve()
-        if real != r and r not in real.parents:
-            raise IngestError(f"{path} is outside the allowed directory {r}")
     if not real.is_file():
         raise IngestError(f"{path} is not a regular file")
     limit = max_mb * 1024 * 1024
     try:
-        with real.open("rb") as stream:
-            data = stream.read(limit + 1)
-    except OSError as exc:
+        data = read_bytes_no_follow(real, limit + 1)
+    except (OSError, PathViolation) as exc:
         raise IngestError(f"cannot read {path}: {exc}") from exc
     size = len(data)
     if size > limit:

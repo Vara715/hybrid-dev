@@ -40,9 +40,13 @@ async def restore_checkpoint(store: Store, task_id: str) -> dict[str, str]:
     if rc or kind.strip() != "commit":
         raise ValueError("verified commit is unavailable in the registered repository")
 
+    from hybriddev.security.policy import PathViolation, ensure_no_symlink_inside
+
     parent = root / ".hybriddev" / "recovery"
-    if parent.resolve() != parent:
-        raise ValueError("recovery directory contains a symbolic link")
+    try:
+        ensure_no_symlink_inside(root, parent)
+    except PathViolation as exc:
+        raise ValueError(f"recovery directory contains a symbolic link: {exc}") from exc
     parent.mkdir(parents=True, exist_ok=True)
     dest = Path(tempfile.mkdtemp(prefix=f"{commit[:12]}-", dir=parent))
     info = {"task_id": task_id, "commit": commit, "workspace": str(dest)}

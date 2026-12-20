@@ -2,7 +2,9 @@
 Enforced by the orchestrator independently of anything a model says."""
 from __future__ import annotations
 
+import os
 import re
+import stat
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -41,6 +43,42 @@ def resolve_inside(root: Path, rel: str) -> Path:
     if p != root and root not in p.parents:
         raise PathViolation(f"{rel!r} escapes workspace {root}")
     return p
+
+
+def ensure_no_symlink_inside(root: Path, path: Path) -> Path:
+    """Return resolved path under root, rejecting traversal and any symlink component below root."""
+    real_root = root.resolve()
+    real_path = path.resolve()
+    if real_path != real_root and real_root not in real_path.parents:
+        raise PathViolation(f"{path} is outside the allowed directory {real_root}")
+    for base in (root, real_root):
+        try:
+            rel = path.relative_to(base)
+        except ValueError:
+            continue
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PathViolation(f"{path} traverses a symbolic link inside {real_root}")
+        break
+    return real_path
+
+
+def read_bytes_no_follow(path: Path, max_bytes: int | None = None) -> bytes:
+    """Read a regular file without following a final symlink component (POSIX O_NOFOLLOW)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PathViolation(f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            return stream.read() if max_bytes is None else stream.read(max_bytes)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def in_scope(rel: str, patterns: list[str]) -> bool:

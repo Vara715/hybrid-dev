@@ -159,7 +159,26 @@ def _read(path: Path) -> dict[str, Any]:
 
 
 def _project_layer(project_root: Path, global_cfg: dict) -> dict:
-    local = _read(project_root / ".hybriddev" / "config.yaml")
+    from hybriddev.security.policy import PathViolation, ensure_no_symlink_inside, read_bytes_no_follow
+
+    cfg_path = project_root / ".hybriddev" / "config.yaml"
+    try:
+        real = ensure_no_symlink_inside(project_root, cfg_path)
+        if not real.exists():
+            return {}
+        raw = read_bytes_no_follow(real).decode("utf-8")
+    except PathViolation as exc:
+        raise ConfigError(f"project config must not traverse a symbolic link or leave project root: {exc}") from exc
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{cfg_path}: cannot read project config: {exc}") from exc
+    try:
+        local = yaml.safe_load(raw) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{cfg_path}: invalid YAML: {e}") from e
+    if not isinstance(local, dict):
+        raise ConfigError(f"{cfg_path}: top level must be a mapping")
     # Executables and host security settings must originate from user-owned configuration.
     for key in ("security", "budget", "server"):
         if key in local and local[key] != global_cfg[key]:

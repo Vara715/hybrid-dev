@@ -109,3 +109,37 @@ def backup(store: Store, dest: Path) -> Path:
         dst.close()
         src.close()
     return dest
+
+
+def prune(store: Store, older_than_days: int = 30, *, dry_run: bool = True, now: float | None = None) -> dict[str, int | bool | float]:
+    """Prune old events, read notifications, and expired quota observations. Never removes audit logs, approvals, or tasks."""
+    import time
+
+    if older_than_days < 1:
+        raise ValueError("older_than_days must be at least 1")
+    cutoff = (time.time() if now is None else now) - older_than_days * 86400
+    queries = {
+        "events": ("SELECT COUNT(*) n FROM events WHERE ts < ?", "DELETE FROM events WHERE ts < ?"),
+        "notifications": (
+            "SELECT COUNT(*) n FROM notifications WHERE read=1 AND last_ts < ?",
+            "DELETE FROM notifications WHERE read=1 AND last_ts < ?",
+        ),
+        "quota_obs": (
+            "SELECT COUNT(*) n FROM quota_obs WHERE kind NOT IN ('auth_required','reset') AND until IS NOT NULL AND until < ? AND ts < ?",
+            "DELETE FROM quota_obs WHERE kind NOT IN ('auth_required','reset') AND until IS NOT NULL AND until < ? AND ts < ?",
+        ),
+    }
+    counts: dict[str, int] = {}
+    if dry_run:
+        for table, (count_sql, _) in queries.items():
+            args = (cutoff, cutoff) if table == "quota_obs" else (cutoff,)
+            counts[table] = int(store.one(count_sql, args)["n"])
+    else:
+        with store.tx() as c:
+            for table, (count_sql, delete_sql) in queries.items():
+                args = (cutoff, cutoff) if table == "quota_obs" else (cutoff,)
+                counts[table] = int(c.execute(count_sql, args).fetchone()["n"])
+                if counts[table]:
+                    c.execute(delete_sql, args)
+            store.audit("user", "db.prune", f"days={older_than_days} deleted={counts}")
+    return {"dry_run": dry_run, "older_than_days": older_than_days, "cutoff": cutoff, **counts}

@@ -1,6 +1,6 @@
 # Handoff for December 20 (updated)
 
-Start with DEVELOPMENT_STATE.md and TASK_QUEUE.md, then run the baseline before editing. TEST_REPORT.md records the latest run of **180 passed, 4 skipped, 1 sandbox-only Bubblewrap failure**, frontend Vitest **3/3 passed**, TypeScript check and Vite production build. The master specification is DEVELOPMENT_PROMPT.md. Keep inference quota-free.
+Start with DEVELOPMENT_STATE.md and TASK_QUEUE.md, then run the baseline before editing. TEST_REPORT.md records the latest run of **183 passed, 4 skipped, 1 sandbox-only Bubblewrap failure**, frontend Vitest **3/3 passed**, TypeScript check and Vite production build. The master specification is DEVELOPMENT_PROMPT.md. Keep inference quota-free.
 
 ## Completed in this session
 
@@ -12,6 +12,7 @@ Start with DEVELOPMENT_STATE.md and TASK_QUEUE.md, then run the baseline before 
    - Updated `frontend/src/pages.tsx` and `frontend/src/App.tsx` with project registration/priority controls, memory creation with context opt-in, per-project analytics table, and authenticated JSON/CSV export.
    - Set `asyncio_default_fixture_loop_scope = "function"` in `pyproject.toml`.
 4. Ran `npm --prefix frontend ci`, `npm --prefix frontend test` (3/3 passed), and `npm --prefix frontend run build`, replacing the stale bundled dashboard in `src/hybriddev/web/` with first-frame WebSocket auth, workflow confirmation, project/memory management, and analytics export.
+5. Added retention pruning (`prune()` + `hybrid db prune --days N [--apply]`), incremental replanning (`plan_with_agent(..., existing_tasks=...)`, `POST /api/v1/runs/{run_id}/replan`, `hybrid replan`), `extra_deps` validation in `src/hybriddev/core/plan.py`, instruction history in `GET /api/v1/tasks/{task_id}`, and batch review (`run_review_batch()` + `review.batch_max_tasks`). Added `tests/integration/test_replan_retention_batch_review.py`.
 
 ## Remaining open items
 

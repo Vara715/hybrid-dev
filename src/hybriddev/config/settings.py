@@ -61,6 +61,7 @@ class Security(Strict):
 class Review(Strict):
     enabled: bool = True
     min_risk: Literal["medium", "high"] = "medium"   # tasks at or above this risk get an agent review (low = deterministic checks only)
+    batch_max_tasks: int = Field(4, ge=1, le=16)
 
 
 class Verification(Strict):

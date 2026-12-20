@@ -41,7 +41,15 @@ REPOSITORY FILES (up to 200):
 """
 
 
-async def plan_with_agent(orch, root: Path, request: str, mode: str, *, settings: Config | None = None) -> Plan:
+async def plan_with_agent(
+    orch,
+    root: Path,
+    request: str,
+    mode: str,
+    *,
+    settings: Config | None = None,
+    existing_tasks: list[dict[str, str]] | None = None,
+) -> Plan:
     from hybriddev.orchestration.router import Router  # local import: avoid cycle
     spec = {"complexity": "high", "risk": "low", "category": "planning", "role": "lead"}
     policy = orch.cfg
@@ -61,6 +69,15 @@ async def plan_with_agent(orch, root: Path, request: str, mode: str, *, settings
     provider = orch.registry.providers[d.provider]
     files = [f for f in await list_files(root) if not is_sensitive_file(f)][:200]
     base = PROMPT.format(schema=json.dumps(Plan.model_json_schema()), mode=mode, request=redact(request), files="\n".join(files))
+    if existing_tasks:
+        summary = "\n".join(
+            f"- {item['key']} [{item['state']}]: {redact(item.get('title', ''))[:120]}"
+            for item in existing_tasks[:100]
+        )
+        base += (
+            "\n\nEXISTING TASKS (do NOT duplicate or redefine these IDs; only emit NEW follow-up tasks "
+            "and reference existing IDs in dependencies when needed):\n" + summary
+        )
     prompt, last_err = base, "no output"
     planning_id = f"plan-{uuid4().hex}"
     deadline = asyncio.get_running_loop().time() + policy.execution.task_timeout_seconds
@@ -104,7 +121,8 @@ async def plan_with_agent(orch, root: Path, request: str, mode: str, *, settings
                     orch.quota.auth_required(d.provider)
                 raise PlanningUnavailable(f"{d.provider}: {kind}")
         try:
-            plan = parse_plan_text("\n".join(chunks))
+            existing_keys = {item["key"] for item in existing_tasks} if existing_tasks else frozenset()
+            plan = parse_plan_text("\n".join(chunks), extra_deps=existing_keys)
             return plan.model_copy(update={"mode": mode})
         except PlanError as e:
             last_err = str(e)[:600]

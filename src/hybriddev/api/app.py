@@ -104,6 +104,11 @@ class MemoryIn(BaseModel):
     include_in_context: bool = False
 
 
+class ReplanIn(BaseModel):
+    prompt: str
+    plan: dict | None = None
+
+
 class RunIn(BaseModel):
     project_root: str
     prompt: str
@@ -234,6 +239,43 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
             raise HTTPException(404, {"error": "unknown run"})
         except PlanError as exc:
             raise HTTPException(422, {"error": str(exc)})
+
+    @app.post("/api/v1/runs/{run_id}/replan", dependencies=[Depends(auth)], status_code=201)
+    async def replan_run(run_id: str, body: ReplanIn):
+        from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
+
+        run = store.one("SELECT r.*, p.root FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?", (run_id,))
+        if not run:
+            raise HTTPException(404, {"error": "unknown run"})
+        if not body.prompt.strip() and body.plan is None:
+            raise HTTPException(422, {"error": "a nonempty prompt or explicit plan is required"})
+        root = Path(run["root"])
+        existing = [
+            {"key": r["key"], "state": r["state"], "title": json.loads(r["spec"]).get("title", "")}
+            for r in store.q("SELECT key, state, spec FROM tasks WHERE run_id=? ORDER BY seq", (run_id,))
+        ]
+        existing_keys = {item["key"] for item in existing}
+        if body.plan is not None:
+            try:
+                plan = parse_plan(body.plan, extra_deps=existing_keys)
+            except PlanError as exc:
+                raise HTTPException(422, {"error": str(exc)}) from exc
+            check_commands(plan)
+        else:
+            run_cfg = project_config(root)
+            try:
+                plan = await plan_with_agent(orch, root, body.prompt, run["mode"], settings=run_cfg, existing_tasks=existing)
+            except PlanningUnavailable as exc:
+                raise HTTPException(409, {"error": "planning_unavailable", "detail": str(exc)}) from exc
+            if any(task.verify for task in plan.tasks):
+                raise HTTPException(409, {"error": "verification_review_required", "plan": plan.model_dump(),
+                                          "detail": "Review the proposed argv, then resubmit the reviewed plan in the plan field."})
+        try:
+            added = append_tasks(store, run_id, plan.tasks, cfg)
+        except PlanError as exc:
+            raise HTTPException(422, {"error": str(exc)}) from exc
+        store.audit("api-user", "run.replan", json.dumps({"run": run_id, "added": list(added)}))
+        return {"run_id": run_id, "tasks": added}
 
     @app.post("/api/v1/runs/{run_id}/{operation}", dependencies=[Depends(auth)])
     def run_dispatch(run_id: str, operation: Literal["pause", "unpause"]):
@@ -376,6 +418,8 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
                 "attempts": [dict(r) for r in store.q("SELECT * FROM attempts WHERE task_id=? ORDER BY id", (task_id,))],
                 "reviews": [{"attempt": r["attempt"], "provider": r["provider"], "verdict": r["verdict"], **json.loads(r["findings"] or "{}"), "ts": r["ts"]}
                             for r in store.q("SELECT * FROM reviews WHERE task_id=? ORDER BY id", (task_id,))],
+                "instructions": [{"seq": r["seq"], "ts": r["ts"], **json.loads(r["payload"])}
+                                 for r in store.q("SELECT seq, payload, ts FROM events WHERE task_id=? AND kind='instruction.queued' ORDER BY seq", (task_id,))],
                 "routing": routing(task_id)}
 
     @app.post("/api/v1/tasks/{task_id}/pause", dependencies=[Depends(auth)])

@@ -445,6 +445,53 @@ def extend_run(run_id: str, plan_file: Path) -> None:
         raise typer.BadParameter(str(error)) from error
 
 
+@app.command("replan")
+def replan_run(run_id: str, prompt: str = typer.Option(..., "--prompt", help="incremental requirement or follow-up work"),
+               plan_file: Optional[Path] = typer.Option(None, "--plan-file", help="reviewed JSON plan of new tasks to append"),
+               mock: bool = typer.Option(False, "--mock", help="use the mock provider only"),
+               json_out: bool = typer.Option(False, "--json")) -> None:
+    """Incrementally append new tasks to an existing run without altering dispatched tasks."""
+    from hybriddev.core.service import append_tasks
+    from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
+
+    store = open_store()
+    run = store.one("SELECT r.*, p.root FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?", (run_id,))
+    if not run:
+        out.print(f"[red]unknown run {run_id}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    root = Path(run["root"])
+    cfg = _cfg(root)
+    if mock:
+        _mock_only(cfg)
+    try:
+        existing = [
+            {"key": r["key"], "state": r["state"], "title": json.loads(r["spec"]).get("title", "")}
+            for r in store.q("SELECT key, state, spec FROM tasks WHERE run_id=? ORDER BY seq", (run_id,))
+        ]
+        existing_keys = {item["key"] for item in existing}
+        if plan_file:
+            plan = parse_plan_text(plan_file.read_text(encoding="utf-8"), extra_deps=existing_keys)
+        else:
+
+            async def go():
+                orch = Orchestrator(store, cfg, Registry(cfg))
+                orch.caps = await orch.registry.discover_all()
+                return await plan_with_agent(orch, root, prompt, run["mode"], existing_tasks=existing)
+
+            plan = asyncio.run(go())
+            if any(task.verify for task in plan.tasks):
+                _review_planned_commands(plan)
+        added = append_tasks(store, run_id, plan.tasks, cfg)
+    except (ConfigError, OSError, PlanError, PlanningUnavailable) as exc:
+        out.print(f"[red]{exc}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    store.audit("cli-user", "run.replan", json.dumps({"run": run_id, "added": list(added)}))
+    if json_out:
+        _emit({"run_id": run_id, "tasks": added}, True)
+    else:
+        out.print(f"appended {len(added)} task(s) to {run_id}: {added}")
+
+
 @app.command()
 def chat(task_id: str, message: str) -> None:
     """Submit instructions at the next safe task boundary."""
@@ -768,6 +815,20 @@ def db_version() -> None:
 def db_backup(dest: Path = typer.Argument(..., help="destination file")) -> None:
     from hybriddev.storage.migrations import backup
     out.print(f"backup written to {backup(open_store(), dest)}")
+
+
+@db_app.command("prune")
+def db_prune(days: int = typer.Option(30, "--days", min=1, help="remove records older than this many days"),
+             apply: bool = typer.Option(False, "--apply", help="delete matching records (default is dry-run)"),
+             json_out: bool = typer.Option(False, "--json")) -> None:
+    """Preview or prune old events, read notifications, and expired quota observations."""
+    from hybriddev.storage.migrations import prune
+    result = prune(open_store(), days, dry_run=not apply)
+    if json_out:
+        _emit(result, True)
+    else:
+        verb = "Would delete" if result["dry_run"] else "Deleted"
+        out.print(f"{verb} events={result['events']} notifications={result['notifications']} quota_obs={result['quota_obs']} (older than {days}d)")
 
 
 @app.command()

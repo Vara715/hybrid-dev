@@ -1,5 +1,15 @@
 # Verification
 
+## December 20 replanning, retention, and batch review
+
+| Command | Result |
+| --- | --- |
+| `.venv/bin/ruff check src tests/integration/test_replan_retention_batch_review.py` | Passed |
+| `.venv/bin/python -m pytest -q -rs` | **183 passed, 4 skipped, 1 failed** in 41.60s (1 Starlette deprecation warning) |
+
+Skips: Playwright (`playwright` not installed in `.venv`) and 3 opt-in smoke tests (`HYBRID_REAL_SMOKE=1` / `HYBRID_REAL_EXEC=1`).
+Failure: `tests/integration/test_verifier_isolation.py::test_real_bubblewrap_verifier_when_namespaces_are_available` failed inside the nested sandbox with `bwrap: Creating new namespace failed: Function not implemented` (`ENOSYS`).
+
 ## December 20 hardening, P1 API/CLI, and frontend rebuild
 
 Environment: Arch Linux host, `.venv/bin/python` (Python 3.13), Node `v26.14.0`, npm `12.2.3`. No live provider inference was run.

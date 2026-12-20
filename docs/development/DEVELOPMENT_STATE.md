@@ -14,7 +14,7 @@ The repository contains an installable local orchestrator and dashboards. This i
 | Operator interfaces | CLI, Textual and bundled React dashboard share a database. REST and WebSocket endpoints require authentication. CLI includes model discovery reporting, project listing, task instructions, review inspection and plan extension. SSH tunnel instructions are in the operations guide. |
 | Extensions | Eleven built-in workflows, command trust checks, hash-authorized plugins, local analytics, persistent notifications and optional desktop notification delivery. |
 
-Complex API requests use the lead planner under the project budget. Clients review generated verification commands before submission. Approval decisions and run completion each commit their state and events atomically. The December 20 Linux milestone passed 172 tests with 5 skips.
+Complex API requests use the lead planner under the project budget. Clients review generated verification commands before submission. CLI and REST workflow confirmations bind the project root, workflow name and expanded plan. The submitted audit includes the matching review ID. The dashboard source now displays these command arrays and needs a build and browser test. Approval decisions and run completion each commit their state and events atomically. The December 20 Linux milestone passed 172 tests with 5 skips.
 
 ## Defects addressed in this pass
 

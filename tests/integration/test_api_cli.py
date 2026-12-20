@@ -107,3 +107,34 @@ def test_api_workflows_and_plugins(store, project):
     assert c.post("/api/v1/workflows/import", headers=h, json={"yaml": yml, "confirm_commands": True}).json()["imported"]
     assert c.get("/api/v1/plugins", headers=h).json()["plugins"] == {}
     assert c.get("/api/v1/plugins").status_code == 401
+
+
+def test_workflow_confirmation_binds_project_and_expanded_plan(store, project):
+    commands = [["python", "-V"], ["python", "--version"]]
+    cfg, orch = make(store, {"verification": {"profiles": {"allowed": commands}}})
+    client = TestClient(create_app(store, cfg, orch, run_scheduler=False))
+    path = project / ".hybriddev" / "workflows" / "check.yaml"
+    path.parent.mkdir(parents=True)
+    workflow = "name: check\nstages:\n  - {id: a, title: t, description: d, verify: [[python, -V]]}\n"
+    path.write_text(workflow)
+    url = "/api/v1/workflows/check/run"
+    headers = {"Authorization": f"Bearer {load_token()}"}
+    body = {"project_root": str(project), "trust_commands": True}
+    preview = client.post(url, headers=headers, json=body)
+    assert preview.status_code == 409
+    first = preview.json()["detail"]
+    assert first["commands"] == commands[:1]
+    body["review_id"] = first["review_id"]
+    path.write_text(workflow.replace("-V", "--version"))
+    changed = client.post(url, headers=headers, json=body)
+    assert changed.status_code == 409
+    second = changed.json()["detail"]
+    assert second["commands"] == commands[1:] and second["review_id"] != first["review_id"]
+    assert not store.q("SELECT id FROM runs")
+    body["review_id"] = second["review_id"]
+    accepted = client.post(url, headers=headers, json=body)
+    assert accepted.status_code == 201
+    decision = json.loads(store.one("SELECT detail FROM audit WHERE action='workflow.verification.approved'")["detail"])
+    assert decision["run"] == accepted.json()["run_id"]
+    assert json.loads(decision["commands"]) == second["commands"]
+    assert decision["review_id"] == body["review_id"]

@@ -12,8 +12,8 @@ Schema v9 adds cached Python declarations and local imports. Modified files and 
 
 ## First open tasks
 
-1. Inventory the external-action paths against master section 24. Enforce approval, binding and audit at each supported executor boundary. Exercise rejection, repeated decisions and crash recovery.
-2. On a registry-connected host run `cd frontend && npm ci && npm test && npm run build`. The shipped dashboard predates first-frame WebSocket authentication. Test the rebuilt dashboard with Playwright and an SSH tunnel. Use a namespace-enabled Linux runner for the positive Bubblewrap case.
+1. Verify workspace-scoped metadata and attachment reads, including symlinks, and inventory the remaining external-action paths against master section 24. Enforce approval, binding and audit at each supported executor boundary. Exercise rejection, repeated decisions and crash recovery.
+2. On a registry-connected host run `cd frontend && npm ci && npm test && npm run build`. The shipped dashboard predates first-frame WebSocket authentication and workflow command confirmation. Test the rebuilt dashboard with Playwright and an SSH tunnel. Use a namespace-enabled Linux runner for the positive Bubblewrap case.
 3. Continue the remaining daemon/client, memory UI, review batching, performance metrics and cross-platform work in TASK_QUEUE.md.
 
 ## Repository and verification environment
@@ -33,3 +33,5 @@ Approval creation, notification and event publication now commit together. A dec
 REST now plans nontrivial prompts with the lead adapter, uses per-project model and quota settings, and checks sensitive attachment consent before a planning call. Generated verification commands require a review round-trip. Each planner request has its own ID and bounded output. The REST-planning and planner/workflow suites passed 26 tests. Direct and explicit-plan requests preserve their quota-free planning path.
 
 The scheduler completes runs, emits the completion event and records the notification in one SQLite write transaction. An independent client can extend the run before or after this transaction without leaving a ready task in a terminal run. Event failure rolls back completion. The completion, pause and notification suites passed 11 tests. The full suite passed 172 tests with 5 skips. Both installed-provider discovery tests passed separately with live execution disabled.
+
+Project workflows with commands now require the review ID shown alongside their expanded argument arrays. The CLI and API reject a stale ID if the plan changes. CLI users repeat the previewed command with `--trust-commands --review-id ID`. REST clients resubmit the ID with `trust_commands=true`. The dashboard source lists project workflows and handles this review. The backend and CLI suites passed 28 tests. Frontend dependencies are deferred to a connected host. Keep the installed dashboard assets until a tested build replaces them.

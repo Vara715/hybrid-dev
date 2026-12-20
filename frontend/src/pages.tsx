@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Approval, Ev, TaskRow } from "./api";
+import { api, ApiError, Approval, Ev, TaskRow } from "./api";
 import { Badge, Btn, Card, Dag, State, Table } from "./components";
 import { useApi } from "./hooks";
 
@@ -261,20 +261,32 @@ export function Settings() {
 interface WfInfo { origin: string; description?: string; stages?: number; error?: string; inputs?: Record<string, { description: string; required: boolean; default: string | null; type: string }> }
 
 export function Workflows({ say }: { say: Say }) {
-  const wfs = useApi<Record<string, WfInfo>>("/workflows");
   const projects = useApi<{ id: string; name: string; root: string }[]>("/projects");
   const [sel, setSel] = useState<string | null>(null);
   const [root, setRoot] = useState("");
+  const wfs = useApi<Record<string, WfInfo>>(root ? `/workflows?project_root=${encodeURIComponent(root)}` : "/workflows");
   const [vals, setVals] = useState<Record<string, string>>({});
   const [yaml, setYaml] = useState("");
   const [pending, setPending] = useState<string[][] | null>(null);
   const info = sel ? wfs.data?.[sel] : undefined;
   useEffect(() => { if (!root && projects.data?.length) setRoot(projects.data[0].root); }, [projects.data, root]);
+  const requestKey = JSON.stringify([root, sel, vals]);
+  const [review, setReview] = useState<{ key: string; id: string; commands: string[][] } | null>(null);
   const run = async (trust = false) => {
     try {
-      const r = await api<{ run_id: string }>(`/workflows/${sel}/run`, { method: "POST", body: { project_root: root, inputs: vals, trust_commands: trust } });
+      const r = await api<{ run_id: string }>(`/workflows/${sel}/run`, { method: "POST", body: { project_root: root, inputs: vals, trust_commands: trust, review_id: trust && review?.key === requestKey ? review.id : null } });
+      setReview(null);
       say(`started run ${r.run_id} - see Runs & tasks`);
-    } catch (e) { say(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        const detail = e.detail as { error?: string; commands?: string[][]; review_id?: string } | undefined;
+        if (detail?.error === "workflow_review_required" && detail.review_id && Array.isArray(detail.commands)) {
+          setReview({ key: requestKey, id: detail.review_id, commands: detail.commands });
+          return;
+        }
+      }
+      say(e instanceof Error ? e.message : String(e));
+    }
   };
   const imp = async (confirm: boolean) => {
     try {
@@ -303,9 +315,12 @@ export function Workflows({ say }: { say: Say }) {
               {Object.entries(info.inputs ?? {}).map(([k, d]) => (
                 <label key={k} className="block text-sm">{k}{d.required && <span className="text-red-500"> *</span>} <span className="text-xs text-slate-500">{d.description}{d.type === "command" ? " (command, run without a shell)" : ""}</span>
                   <input aria-label={k} value={vals[k] ?? ""} placeholder={d.default ?? ""} onChange={(e) => setVals({ ...vals, [k]: e.target.value })} className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700" /></label>))}
-              <div className="flex gap-2"><Btn kind="good" onClick={() => void run(false)}>Start run</Btn>
-                {info.origin === "project" && <Btn onClick={() => void run(true)} label="Run and trust this project's commands">Trust commands &amp; run</Btn>}</div>
-              {info.origin === "project" && <p className="text-xs text-amber-600 dark:text-amber-300">This workflow ships inside the project and may run commands; review it before trusting.</p>}
+              <Btn kind="good" onClick={() => void run(false)}>Start run</Btn>
+              {review?.key === requestKey && <div role="alert" className="space-y-2">
+                <p>Review the verification commands for this workflow.</p>
+                <ul>{review.commands.map((cmd, i) => <li key={i}><code>{JSON.stringify(cmd)}</code></li>)}</ul>
+                <Btn onClick={() => void run(true)}>Approve and run</Btn>
+              </div>}
             </form>)}
         </Card>
         <Card title="Import a workflow (YAML)">

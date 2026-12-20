@@ -13,7 +13,7 @@ export const setToken = (t: string): void => localStorage.setItem(KEY, t.trim())
 export const clearToken = (): void => localStorage.removeItem(KEY);
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public detail?: unknown) { super(message); }
 }
 
 export function authHeaders(token = getToken()): Record<string, string> {
@@ -28,8 +28,9 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   });
   if (!res.ok) {
     let msg = res.statusText;
-    try { const j = await res.json(); msg = JSON.stringify(j.detail ?? j); } catch { /* not json */ }
-    throw new ApiError(res.status, msg);
+    let detail: unknown;
+    try { const j = await res.json(); detail = j.detail ?? j; msg = JSON.stringify(detail); } catch { /* not json */ }
+    throw new ApiError(res.status, msg, detail);
   }
   return res.json() as Promise<T>;
 }

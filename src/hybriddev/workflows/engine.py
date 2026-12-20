@@ -143,6 +143,12 @@ def instantiate(wf: Workflow, provided: dict[str, str]) -> Plan:
         raise WorkflowError(str(e)) from e
 
 
+def workflow_review_id(project_root: Path, workflow: str, plan: Plan) -> str:
+    snapshot = [str(project_root.resolve()), workflow, plan.model_dump(mode="json")]
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def commands_in(wf: Workflow, inputs: dict[str, str] | None = None) -> list[list[str]]:
     """Every command this workflow would execute - shown to the user before trusting a third-party workflow."""
     vals = {k: (inputs or {}).get(k, i.default if i.default is not None else ("x" if i.type == "string" else ""))

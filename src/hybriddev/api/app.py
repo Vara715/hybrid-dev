@@ -78,6 +78,7 @@ class WorkflowRunIn(BaseModel):
     project_root: str
     inputs: dict[str, str] = {}
     trust_commands: bool = False
+    review_id: str | None = None
 
 
 class WorkflowImportIn(BaseModel):
@@ -418,24 +419,29 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
         from hybriddev.workflows.engine import (
             REVIEW_COMMANDS_FROM,
             WorkflowError,
-            commands_in,
             instantiate,
             load_workflow,
+            workflow_review_id,
         )
         root = Path(body.project_root)
         if not root.is_dir():
             raise HTTPException(422, {"error": "project_root is not a directory"})
         try:
             wf, origin = load_workflow(name, root, store=store)
-            cmds = commands_in(wf, body.inputs)
-            if cmds and origin in REVIEW_COMMANDS_FROM and not body.trust_commands:
-                raise HTTPException(409, {"error": f"workflow comes from an untrusted {origin} and runs commands", "commands": cmds})
             plan = instantiate(wf, body.inputs)
+            cmds = [cmd for task in plan.tasks for cmd in task.verify]
+            review_id = workflow_review_id(root, wf.name, plan)
+            requires_review = bool(cmds and origin in REVIEW_COMMANDS_FROM)
+            stale = body.review_id is not None and body.review_id != review_id
+            if stale or (requires_review and not (body.trust_commands and body.review_id == review_id)):
+                raise HTTPException(409, {"error": "workflow_review_required", "commands": cmds, "review_id": review_id})
         except WorkflowError as e:
             raise HTTPException(422, {"error": str(e)})
         check_commands(plan)
-        approved = wf.name if cmds and origin in REVIEW_COMMANDS_FROM else None
-        return {"run_id": submit_plan(store, project_config(root), root, f"workflow:{name}", plan, approved_workflow=approved)}
+        return {"run_id": submit_plan(store, project_config(root), root, f"workflow:{name}", plan,
+                                      approved_workflow=wf.name if requires_review else None,
+                                      workflow_review_id=review_id if requires_review else None,
+                                      reviewed_plan_actor="api-user" if requires_review else None)}
 
     @app.get("/api/v1/plugins", dependencies=[Depends(auth)])
     def plugins():

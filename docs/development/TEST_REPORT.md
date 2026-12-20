@@ -1,5 +1,9 @@
 # Verification
 
+## December 20 workflow confirmation
+
+With the same environment as below, `.venv/bin/python -m pytest -q tests/integration/test_api_cli.py tests/integration/test_workflows_planner.py` passed 28 tests. The CLI and REST regressions modify the project workflow between preview and confirmation, verify that zero runs were submitted, then check the successful approval audit. Dashboard source changes await the documented frontend build and browser test.
+
 ## December 20 integration milestone
 
 Linux with Python 3.13 in the repository virtual environment. The following commands use the temporary polling harness described below and run from the repository root.

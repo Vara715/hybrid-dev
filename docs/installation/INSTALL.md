@@ -37,7 +37,7 @@ npm test
 npm run build
 ```
 
-`npm test` runs Vitest. The build type-checks TypeScript and writes the dashboard into `src/hybriddev/web`. For interactive development, run `npm run dev` from `frontend` with the daemon listening on port 8765. Vite serves the development dashboard on port 5173.
+`npm test` runs Vitest. The build type-checks TypeScript and writes the dashboard into `src/hybriddev/web`. The source includes workflow confirmation and first-frame WebSocket authentication that require this build before browser acceptance. For interactive development, run `npm run dev` from `frontend` with the daemon listening on port 8765. Vite serves the development dashboard on port 5173.
 
 ### Browser end-to-end tests
 

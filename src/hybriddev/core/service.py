@@ -20,6 +20,7 @@ def open_store() -> Store:
 
 def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, profile: str | None = None,
                 documents: tuple[Document, ...] = (), *, approved_workflow: str | None = None,
+                workflow_review_id: str | None = None,
                 approved_sensitive: frozenset[str] = frozenset(), reviewed_plan_actor: str | None = None) -> str:
     from hybriddev.ingest.documents import attach
     from hybriddev.orchestration.router import WEIGHTS
@@ -61,7 +62,9 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
             detail = {"run": rid, "commands": redact(encoded), "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
             if approved_workflow:
                 detail["workflow"] = approved_workflow
-                store.audit("user", "workflow.verification.approved", json.dumps(detail))
+                if workflow_review_id is not None:
+                    detail["review_id"] = workflow_review_id
+                store.audit(reviewed_plan_actor or "user", "workflow.verification.approved", json.dumps(detail))
             else:
                 store.audit(reviewed_plan_actor, "plan.verification.approved", json.dumps(detail))
         store.audit("user", "run.submit", rid)

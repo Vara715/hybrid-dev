@@ -38,7 +38,8 @@ hybrid workflow import FILE [--yes] | export NAME DEST
 ```
 **Trust model.** Verification commands execute on your machine. Built-in and *imported* (user library) workflows are trusted;
 importing lists the commands and needs `--yes`. A workflow file given by path, or found in a project's `.hybriddev/workflows/`
-(repository content is untrusted), is refused if it contains commands unless you pass `--trust-commands` after reviewing them.
-The web dashboard enforces the same rules.
+(repository content is untrusted), is refused if it contains commands until you review the expanded argument arrays. Repeat the command with `--trust-commands --review-id ID`, using the ID from the preview. The ID covers the project directory, workflow name and expanded plan. Changes require a fresh preview.
+
+REST returns HTTP 409 with `detail.commands` and `detail.review_id`. To approve, repeat the request with `trust_commands` set to true and the displayed `review_id`. The dashboard source implements the same confirmation. Rebuild the bundled dashboard to use this control.
 
 Import approval applies to the exact YAML bytes stored in the user workflow directory. HybridDev records the name and SHA-256 in its database. Editing an imported workflow, or using one imported before digest tracking, requires fresh approval before its commands can run. To approve the revision for future runs, review and import that file again.

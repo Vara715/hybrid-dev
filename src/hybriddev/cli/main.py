@@ -133,7 +133,8 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         plan_file: Optional[Path] = typer.Option(None, "--plan-file", help="JSON plan (validated strictly)"),
         workflow: Optional[str] = typer.Option(None, "--workflow", help="workflow name or YAML path"),
         input_: list[str] = typer.Option([], "--input", help="workflow input NAME=VALUE (repeatable)"),
-        trust_commands: bool = typer.Option(False, "--trust-commands", help="allow verification commands from an untrusted workflow file"),
+        trust_commands: bool = typer.Option(False, "--trust-commands", help="approve the workflow identified by --review-id"),
+        review_id: Optional[str] = typer.Option(None, "--review-id", help="workflow review ID printed with the expanded commands"),
         attach: list[Path] = typer.Option([], "--attach", help="document to attach: md/txt/pdf/docx/image (repeatable)"),
         allow_sensitive: bool = typer.Option(False, "--allow-sensitive", help="permit sending attachments that look sensitive to providers"),
         discover_checks_: bool = typer.Option(False, "--discover-checks", help="review manifest checks to add to each task"),
@@ -144,9 +145,9 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
     from hybriddev.workflows.engine import (
         REVIEW_COMMANDS_FROM,
         WorkflowError,
-        commands_in,
         instantiate,
         load_workflow,
+        workflow_review_id,
     )
     root = project.resolve()
     overrides: dict = {"optimization": {"profile": profile}} if profile else {}
@@ -161,16 +162,19 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
         if workflow:
             wf, origin = load_workflow(workflow, root)
             vals = _parse_inputs(input_)
-            cmds = commands_in(wf, vals)
-            if cmds and origin in REVIEW_COMMANDS_FROM and not trust_commands:
+            plan = instantiate(wf, vals)
+            cmds = [cmd for task in plan.tasks for cmd in task.verify]
+            current_review = workflow_review_id(root, wf.name, plan)
+            if (cmds and origin in REVIEW_COMMANDS_FROM and not (trust_commands and review_id == current_review)) or (
+                review_id is not None and review_id != current_review
+            ):
                 out.print(f"[yellow]workflow {wf.name!r} comes from an untrusted {origin} and would execute:[/yellow]")
                 for c in cmds:
                     out.print(json.dumps(c), markup=False)
-                out.print("re-run with --trust-commands after reviewing them, or `hybrid workflow import` it")
+                typer.echo(f"After review, re-run with --trust-commands --review-id {current_review}")
                 raise typer.Exit(EXIT_USAGE)
             if cmds and origin in REVIEW_COMMANDS_FROM:
                 approved_workflow = wf.name
-            plan: Plan = instantiate(wf, vals)
             text = text or f"workflow:{wf.name} {vals}"
         elif plan_file:
             plan = parse_plan_text(plan_file.read_text(encoding="utf-8"))
@@ -213,7 +217,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             out.print("not sent; re-run with --allow-sensitive to confirm")
             raise typer.Exit(EXIT_USAGE)
     store = open_store()
-    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs), approved_workflow=approved_workflow,
+    rid = submit_plan(store, cfg, root, text or "", plan, profile, tuple(docs), approved_workflow=approved_workflow, workflow_review_id=review_id,
                       approved_sensitive=frozenset(d.sha256 for d in flagged))
 
     async def go():

@@ -31,6 +31,9 @@ def daemon(tmp_path, project):
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.yaml").write_text("providers:\n  codex: {enabled: false, executable: codex}\n  antigravity: {enabled: false, executable: agy}\n  mock: {enabled: true, executable: mock, roles: [lead, worker, reviewer]}\n", encoding="utf-8")
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        commands = [[sys.executable, "-V"], [sys.executable, "--version"]]
+        config.write("verification:\n  profiles:\n    runtime: " + json.dumps(commands) + "\n")
     env = {**os.environ, "HYBRIDDEV_HOME": str(home)}
     port = free_port()
     proc = subprocess.Popen([sys.executable, "-m", "hybriddev.cli.main", "daemon", "--port", str(port)], env=env,
@@ -135,4 +138,36 @@ def test_notifications_and_review_visible_in_ui(daemon):
         page.get_by_role("button", name="Inspect m").click()
         page.get_by_text("APPROVE").first.wait_for(timeout=10000)              # the agent-review verdict badge
         page.get_by_role("heading", name="Agent review").wait_for()
+        browser.close()
+
+
+def test_dashboard_requires_new_workflow_review_after_edit(daemon):
+    base, token, project = daemon
+    folder = project / ".hybriddev" / "workflows"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "check.yaml"
+    command = [sys.executable, "-V"]
+    workflow = {"name": "local-check", "stages": [
+        {"id": "check", "title": "Check", "description": "check Python", "verify": [command]}
+    ]}
+    path.write_text(json.dumps(workflow), encoding="utf-8")
+    with pw.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(f"{base}/#token={token}")
+        page.get_by_role("link", name="Workflows").click()
+        page.get_by_role("button", name="bugfix").click()
+        page.get_by_role("combobox", name="Project root").fill(str(project))
+        page.get_by_role("button", name="local-check").click()
+        page.get_by_role("button", name="Start run").click()
+        page.get_by_role("alert").get_by_text(json.dumps(command, separators=(",", ":")), exact=True).wait_for()
+        command[1] = "--version"
+        path.write_text(json.dumps(workflow), encoding="utf-8")
+        confirm = page.get_by_role("button", name="Approve and run")
+        confirm.click()
+        page.get_by_role("alert").get_by_text(json.dumps(command, separators=(",", ":")), exact=True).wait_for()
+        assert call(base, token, "/api/v1/runs") == []
+        confirm.click()
+        page.get_by_text("started run").wait_for()
+        assert len(call(base, token, "/api/v1/runs")) == 1
         browser.close()

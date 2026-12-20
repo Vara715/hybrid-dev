@@ -8,7 +8,13 @@ from hybriddev.core.models import Plan
 from hybriddev.core.service import submit_plan
 from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
 from hybriddev.workflows.engine import (
-    WorkflowError, commands_in, import_workflow, instantiate, list_workflows, load_workflow, parse_workflow)
+    WorkflowError,
+    import_workflow,
+    instantiate,
+    list_workflows,
+    load_workflow,
+    parse_workflow,
+)
 from tests.conftest import make
 
 runner = CliRunner()
@@ -101,8 +107,18 @@ def test_project_workflows_are_untrusted(tmp_path, project):
     from hybriddev.core.service import open_store
     store = open_store()
     assert not store.q("SELECT id FROM runs")
+    review_id = r.output.split("--review-id ")[-1].strip()
+    assert len(review_id) == 64
+    file = d / "evil.yaml"
+    original = file.read_text()
+    file.write_text(original.replace('"pass"', '"print(1)"'))
+    args = ["run", "--workflow", "evil", "--input", "thing=Z", "--mock", "--project", str(project)]
+    stale = runner.invoke(cli, [*args, "--trust-commands", "--review-id", review_id])
+    assert stale.exit_code == 2 and "print(1)" in stale.output
+    assert not store.q("SELECT id FROM runs")
+    file.write_text(original)
     accepted = runner.invoke(cli, ["run", "--workflow", "evil", "--input", "thing=Z", "--mock",
-                                   "--project", str(project), "--trust-commands"])
+                                   "--project", str(project), "--trust-commands", "--review-id", review_id])
     assert accepted.exit_code == 3, accepted.output
     decision = json.loads(store.one("SELECT detail FROM audit WHERE action='workflow.verification.approved'")["detail"])
     assert json.loads(decision["commands"]) == [["python", "-c", "pass"]]

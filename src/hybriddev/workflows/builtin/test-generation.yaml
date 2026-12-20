@@ -9,7 +9,7 @@ stages:
   - id: gaps
     title: Find coverage gaps in {{target}}
     description: "Identify untested behaviour in {{target}} and list the test cases to add in docs/TEST_PLAN.md."
-    category: analysis
+    category: testing
     complexity: low
     write_scope: ["docs/TEST_PLAN.md"]
   - id: write

@@ -33,6 +33,7 @@ class Optimization(Strict):
 class Routing(Strict):
     preferred_lead: str = "codex"
     preferred_worker: str = "antigravity"
+    category_providers: dict[str, str] = Field(default_factory=lambda: {"testing": "antigravity"})
     automatic_fallback: bool = True
     allow_critical_downgrade: bool = False
 

@@ -33,9 +33,30 @@ class Router:
     def route(self, spec: dict, caps: dict[str, Capabilities], running: dict[str, int], profile: str,
               exclude: set[str] = frozenset(), strict_role: bool = False) -> Decision:  # type: ignore[assignment]
         why: list[str] = []
+        cat = str(spec.get("category", "")).strip().lower()
+        cat_key = "testing" if cat in ("test", "tests", "testing", "qa") else cat
+        cat_provider = self.cfg.routing.category_providers.get(cat_key) if cat_key else None
         critical = spec["complexity"] == "high" or spec["risk"] == "high"
         want = spec.get("role") or ("lead" if critical else "worker")
         pinned = spec.get("preferred_provider")
+        if not pinned and cat_provider and want != "reviewer":
+            cpcfg = self.cfg.providers.get(cat_provider)
+            ccaps = caps.get(cat_provider)
+            policy = spec.get("provider_policy")
+            if (
+                cpcfg is not None
+                and cpcfg.enabled
+                and ccaps is not None
+                and (ccaps.installed or ccaps.execution == "manual_handoff")
+                and ccaps.execution != "unavailable"
+                and (policy is None or cat_provider in policy)
+                and cat_provider not in exclude
+            ):
+                pinned = cat_provider
+                if not spec.get("role"):
+                    want = "worker"
+                    critical = False
+                why.append(f"category={cat or cat_key} pinned to {cat_provider}")
         if profile == "manual" and not pinned:
             return Decision(None, wait="manual", explanation=["profile=manual: task needs an explicit provider assignment"])
 

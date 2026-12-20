@@ -430,6 +430,17 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
     def unpause(task_id: str):
         return {"message": unpause_task(store, task_id)}
 
+    @app.post("/api/v1/tasks/{task_id}/retry", dependencies=[Depends(auth)])
+    def retry(task_id: str):
+        from hybriddev.core.service import retry_task
+
+        try:
+            return retry_task(store, task_id, actor="api-user")
+        except KeyError:
+            raise HTTPException(404, {"error": "unknown task"})
+        except ValueError as exc:
+            raise HTTPException(409, {"error": str(exc)}) from exc
+
     @app.post("/api/v1/tasks/{task_id}/reassign", dependencies=[Depends(auth)])
     def reassign(task_id: str, body: ReassignIn):
         if body.provider is not None and body.provider not in cfg.providers:

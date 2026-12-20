@@ -104,6 +104,7 @@ class CodexProvider(Provider):
         rc, stderr = 1, ""
         completed = False
         failure = ""
+        malformed = False
         async with asyncio.timeout(req.timeout):
             async for kind, val in stream_lines(argv, req.workspace, input_text=prompt):
                 if kind == "err":
@@ -116,10 +117,10 @@ class CodexProvider(Provider):
                     try:
                         event = json.loads(val)
                     except ValueError:
-                        failure = "malformed Codex JSON event"
+                        malformed = True
                         continue
                     if not isinstance(event, dict):
-                        failure = "unexpected Codex JSON event"
+                        malformed = True
                         continue
                     typ = event.get("type")
                     item = event.get("item")
@@ -140,7 +141,7 @@ class CodexProvider(Provider):
                         elif item.get("type") == "command_execution":
                             yield ProviderEvent(kind=EventKind.TOOL, text="Codex ran a command")
         if structured and not completed and not failure:
-            failure = "Codex exited without a completed turn"
+            failure = "malformed Codex JSON event" if malformed else "Codex exited without a completed turn"
         if rc == 0 and not failure:
             yield ProviderEvent(kind=EventKind.COMPLETED)
         else:

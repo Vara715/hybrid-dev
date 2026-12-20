@@ -68,6 +68,10 @@ def submit_plan(store: Store, cfg: Config, root: Path, prompt: str, plan: Plan, 
             else:
                 store.audit(reviewed_plan_actor, "plan.verification.approved", json.dumps(detail))
         store.audit("user", "run.submit", rid)
+    # Persist a reusable copy of the submitted plan outside the write transaction.
+    plans_dir = data_dir() / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    (plans_dir / f"{rid}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     return rid
 
 
@@ -163,6 +167,54 @@ def unpause_task(store: Store, task_id: str) -> str:
     store.transition(task_id, S.READY, "resumed by user")
     store.audit("user", "task.unpause", task_id)
     return "ready"
+
+
+def retry_task(store: Store, task_id: str, actor: str = "user") -> dict[str, object]:
+    """Reset a FAILED task to READY and un-cascade dependents that failed solely due to it."""
+    from hybriddev.core.models import TaskState as S
+
+    with store.tx() as c:
+        row = store.task(task_id)
+        if S(row["state"]) != S.FAILED:
+            raise ValueError(f"task is {row['state']}, not FAILED")
+        store.transition(
+            task_id,
+            S.READY,
+            "manual retry requested",
+            attempts=0,
+            escalated=0,
+            failure_context=None,
+            lease_owner=None,
+            lease_expires=None,
+        )
+        c.execute("DELETE FROM meta WHERE key=?", (f"excluded_providers/{task_id}",))
+        # BFS over downstream tasks in the same run that failed only because of a failed dependency.
+        queue = [task_id]
+        seen = {task_id}
+        requeued: list[str] = []
+        while queue:
+            cur = queue.pop(0)
+            children = c.execute("SELECT task_id FROM task_deps WHERE depends_on=?", (cur,)).fetchall()
+            for child in children:
+                cid = child["task_id"]
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                crow = store.task(cid)
+                if crow["state"] != S.FAILED.value:
+                    continue
+                last = c.execute(
+                    "SELECT reason FROM transitions WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                if last and last["reason"] == "dependency failed or was cancelled":
+                    store.transition(cid, S.BLOCKED, "parent task retried")
+                    requeued.append(cid)
+                    queue.append(cid)
+        c.execute("UPDATE runs SET state='ACTIVE' WHERE id=? AND state='FINISHED_WITH_FAILURES'", (row["run_id"],))
+        store.audit(actor, "task.retry", json.dumps({"task": task_id, "requeued_dependents": requeued}))
+        store.emit("task.retried", row["run_id"], task_id, {"requeued_dependents": requeued})
+    return {"task_id": task_id, "run_id": row["run_id"], "state": "READY", "requeued_dependents": requeued}
 
 
 def reassign_task(store: Store, task_id: str, provider: str | None) -> str:

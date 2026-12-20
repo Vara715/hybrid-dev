@@ -180,7 +180,7 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
             plan = parse_plan_text(plan_file.read_text(encoding="utf-8"))
             text = text or f"plan:{plan_file}"
         elif text:
-            plan, notes = _plan_prompt(cfg, root, text, ai_plan)
+            plan, notes = _plan_prompt(cfg, root, text, ai_plan, quiet=json_out)
             review_commands = any(task.verify for task in plan.tasks)
         else:
             out.print("[red]provide a prompt, --prompt FILE, --plan-file or --workflow[/red]")
@@ -227,10 +227,11 @@ def run(prompt: Optional[str] = typer.Argument(None), prompt_file: Optional[Path
     asyncio.run(go())
     summary = {row["state"]: row["n"] for row in store.q(
         "SELECT state,COUNT(*) AS n FROM tasks WHERE run_id=? GROUP BY state", (rid,))}
-    res = {"run": rid, "mode": plan.mode, "states": summary, "notes": notes}
+    res = {"run": rid, "mode": plan.mode, "states": summary, "notes": notes,
+           "plan_file": str(data_dir() / "plans" / f"{rid}.json")}
     _emit(res, json_out)
     if not json_out:
-        out.print(f"run {rid} ({plan.mode} mode): {summary}")
+        out.print(f"run {rid} ({plan.mode} mode): {summary} (saved plan: {res['plan_file']})")
         if any(state in ("READY", "ASSIGNED", "RUNNING", "VERIFYING", "REVIEWING") for state in summary):
             out.print(
                 f"[cyan]Run {rid} is active under another scheduler/daemon. "
@@ -259,7 +260,7 @@ def _review_planned_commands(plan: Plan) -> None:
     raise typer.Exit(EXIT_WAITING)
 
 
-def _plan_prompt(cfg, root: Path, text: str, ai_plan: bool) -> tuple[Plan, list[str]]:
+def _plan_prompt(cfg, root: Path, text: str, ai_plan: bool, *, quiet: bool = False) -> tuple[Plan, list[str]]:
     """Direct prompts skip planning entirely. Larger ones are planned by a lead agent (validated); on any
     failure we fall back to ONE task and say so - we never pretend a plan exists."""
     from hybriddev.core.plan import classify
@@ -267,7 +268,8 @@ def _plan_prompt(cfg, root: Path, text: str, ai_plan: bool) -> tuple[Plan, list[
     if mode == "direct" or not ai_plan:
         return plan_for_prompt(text, mode), ([] if mode == "direct" else [f"{mode} request without AI planning: running as a single task"])
     from hybriddev.orchestration.planner import PlanningUnavailable, plan_with_agent
-    typer.echo(f"Planning {mode} request with lead agent...", err=True)
+    if not quiet:
+        typer.echo(f"Planning {mode} request with lead agent...", err=True)
 
     async def go():
         orch = Orchestrator(open_store(), cfg, Registry(cfg))
@@ -667,6 +669,22 @@ def reassign(task_id: str, provider: str | None = typer.Argument(None, help="omi
     """Pin a not-yet-started task to a provider."""
     from hybriddev.core.service import reassign_task
     out.print(reassign_task(open_store(), task_id, provider))
+
+
+@app.command()
+def retry(task_id: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Retry a FAILED task without re-planning and re-queue dependents that cascaded from it."""
+    from hybriddev.core.service import retry_task
+
+    try:
+        res = retry_task(open_store(), task_id, actor="cli-user")
+    except (KeyError, ValueError) as exc:
+        out.print(f"[red]{exc}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    if json_out:
+        _emit(res, True)
+    else:
+        out.print(f"retried {task_id} -> READY (re-queued {len(res['requeued_dependents'])} dependent task(s)); run `hybrid resume` if no daemon is running")
 
 
 @app.command()

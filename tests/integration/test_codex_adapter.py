@@ -84,13 +84,16 @@ async def test_successful_task_streams_output_and_is_verified(store, project, tm
     assert outs == ["working...", "done"]
 
 
-@pytest.mark.parametrize("marker,state,reason", [("FAKE_RATE", "WAITING_QUOTA", "rate_limited"), ("FAKE_QUOTA", "WAITING_QUOTA", "quota_exhausted"),
-                                                  ("FAKE_AUTH", "PAUSED", "auth_required")])
-async def test_failure_classification_drives_scheduler_behaviour(store, project, tmp_path, marker, state, reason):
+@pytest.mark.parametrize("marker,state,reason,expected_attempts", [
+    ("FAKE_RATE", "WAITING_QUOTA", "rate_limited", 0),
+    ("FAKE_QUOTA", "WAITING_QUOTA", "quota_exhausted", 0),
+    ("FAKE_AUTH", "PAUSED", "auth_required", 1),
+])
+async def test_failure_classification_drives_scheduler_behaviour(store, project, tmp_path, marker, state, reason, expected_attempts):
     orch = await go(store, project, make_fake(tmp_path), f"do it {marker}")
     assert store.one("SELECT state FROM tasks")["state"] == state
     assert orch.quota.reason["codex"] == reason and not orch.quota.available("codex")
-    assert store.one("SELECT attempts FROM tasks")["attempts"] == 1       # not retried against an exhausted provider
+    assert store.one("SELECT attempts FROM tasks")["attempts"] == expected_attempts       # quota/rate limits don't burn retries
 
 
 async def test_missing_binary_means_task_waits_never_fakes_success(store, project, tmp_path):
@@ -132,3 +135,32 @@ async def test_json_turn_requires_completion_and_forwards_model_image_and_effort
     assert events[-2].data == {"input_tokens": 5}
     records.pop()
     assert [ev.kind async for ev in adapter.execute(req)][-1] == EventKind.FAILED
+
+
+async def test_stray_non_json_line_ignored_when_turn_completes(tmp_path, monkeypatch):
+    from hybriddev.providers import codex
+    from hybriddev.providers.base import EventKind, ExecutionRequest
+
+    cfg = cfg_for(make_fake(tmp_path)).providers["codex"]
+    adapter = codex.CodexProvider("codex", cfg)
+    await adapter.discover()
+    adapter._exec_help += " --json"
+
+    async def stream_ok(argv, cwd, *, input_text):
+        yield "out", "warning: transient banner"
+        yield "out", json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+        yield "out", json.dumps({"type": "turn.completed"})
+        yield "exit", "0"
+
+    monkeypatch.setattr(codex, "stream_lines", stream_ok)
+    req = ExecutionRequest(task_id="a", project_id="p", workspace=tmp_path, instructions="go")
+    events = [ev async for ev in adapter.execute(req)]
+    assert events[-1].kind == EventKind.COMPLETED
+
+    async def stream_bad(argv, cwd, *, input_text):
+        yield "out", "not json at all"
+        yield "exit", "0"
+
+    monkeypatch.setattr(codex, "stream_lines", stream_bad)
+    events = [ev async for ev in adapter.execute(req)]
+    assert events[-1].kind == EventKind.FAILED and "malformed" in events[-1].text

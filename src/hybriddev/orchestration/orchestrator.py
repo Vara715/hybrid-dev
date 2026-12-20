@@ -172,14 +172,22 @@ class Orchestrator:
             if self.quota.available(p):
                 self._cooling.discard(p)
                 self.notify("provider_recovered", f"{p} is available again", "queued tasks will resume", key=f"recovered:{p}")
-        for r in self.store.q("SELECT id,project_id,state FROM runs WHERE state='ACTIVE'"):
-            states = [x["state"] for x in self.store.q("SELECT state FROM tasks WHERE run_id=?", (r["id"],))]
-            if states and all(TaskState(s) in TERMINAL for s in states):
-                bad = sum(1 for s in states if s != "SUCCEEDED")
-                with self.store.tx() as c:
-                    c.execute("UPDATE runs SET state=? WHERE id=?", ("COMPLETED" if not bad else "FINISHED_WITH_FAILURES", r["id"]))
-                self.store.emit("run.finished", r["id"], None, {"failed_or_cancelled": bad})
-                self.notify("run_completed", f"Run {r['id']} " + ("completed" if not bad else f"finished with {bad} failed/cancelled task(s)"), key=f"run:{r['id']}")
+        terminal = tuple(state.value for state in TERMINAL)
+        placeholders = ",".join("?" for _ in terminal)
+        with self.store.tx() as c:
+            finished = c.execute(
+                "SELECT r.id, SUM(CASE WHEN t.state='SUCCEEDED' THEN 0 ELSE 1 END) AS bad "
+                "FROM runs r JOIN tasks t ON t.run_id=r.id WHERE r.state='ACTIVE' GROUP BY r.id "
+                f"HAVING SUM(CASE WHEN t.state IN ({placeholders}) THEN 0 ELSE 1 END)=0",
+                terminal,
+            ).fetchall()
+            for run in finished:
+                rid, bad = run["id"], run["bad"]
+                state = "FINISHED_WITH_FAILURES" if bad else "COMPLETED"
+                c.execute("UPDATE runs SET state=? WHERE id=?", (state, rid))
+                self.store.emit("run.finished", rid, None, {"failed_or_cancelled": bad})
+                message = f"Run {rid} finished with {bad} failed/cancelled task(s)" if bad else f"Run {rid} completed"
+                self.notify("run_completed", message, key=f"run:{rid}")
         deliver_pending(self.store, self.cfg)
 
     async def tick(self) -> bool:

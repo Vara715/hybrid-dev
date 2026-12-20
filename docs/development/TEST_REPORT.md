@@ -1,5 +1,21 @@
 # Verification
 
+## December 20 integration milestone
+
+Linux with Python 3.13 in the repository virtual environment. The following commands use the temporary polling harness described below and run from the repository root.
+
+```sh
+export PYTHONPATH="$(cat /tmp/hd-dec18-testharness)"
+export HYBRID_REAL_EXEC=0 HYBRID_REAL_SMOKE=0
+.venv/bin/python -m pytest -q tests/integration/test_api_planning.py tests/integration/test_workflows_planner.py
+.venv/bin/python -m pytest -q tests/integration/test_run_completion.py tests/integration/test_run_pause.py tests/integration/test_notifications.py
+.venv/bin/python -m pytest -q -rs
+HYBRID_REAL_SMOKE=1 .venv/bin/python -m pytest -q -rs tests/smoke
+.venv/bin/ruff check src
+```
+
+The planner and workflow suite passed 26 tests. The completion, pause and notification suite passed 11. The final full suite passed **172 tests with 5 skips** in 91.16 seconds, with one Starlette test-client deprecation warning. Playwright was unavailable and Bubblewrap namespace creation was denied. Three opt-in smoke cases were skipped. The separate discovery run passed both CLI probes and skipped live execution. Ruff passed.
+
 ## December 19 integration milestone
 
 The complete suite passed **157 tests**, with **5 skipped** and one dependency deprecation warning in 87.05 seconds. Run with the repository virtual environment. This restricted host used the temporary selector polling workaround described below.

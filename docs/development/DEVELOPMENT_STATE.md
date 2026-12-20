@@ -14,6 +14,8 @@ The repository contains an installable local orchestrator and dashboards. This i
 | Operator interfaces | CLI, Textual and bundled React dashboard share a database. REST and WebSocket endpoints require authentication. CLI includes model discovery reporting, project listing, task instructions, review inspection and plan extension. SSH tunnel instructions are in the operations guide. |
 | Extensions | Eleven built-in workflows, command trust checks, hash-authorized plugins, local analytics, persistent notifications and optional desktop notification delivery. |
 
+Complex API requests use the lead planner under the project budget. Clients review generated verification commands before submission. Approval decisions and run completion each commit their state and events atomically. The December 20 Linux milestone passed 172 tests with 5 skips.
+
 ## Defects addressed in this pass
 
 The earlier handoff described Antigravity as manual-only, treated predecessor success as sufficient for dependent worktrees, and permitted one scheduler to interrupt another's live work. Codex execution omitted the requested model and workspace permission. A reviewed merge previously followed a mutable branch. Some no-op runs gained verified success without a check or human review. Host verifier commands proposed by a model could execute on schema validity alone. Regression coverage now exercises these cases or their corrected boundaries.

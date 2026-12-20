@@ -397,6 +397,7 @@ class Orchestrator:
             limit = cfg.providers[provider_name].max_calls_24h
             if not self.quota.reserve_call(provider_name, limit, "implementation", tid):
                 self._close_attempt(attempt_id, "local_budget")
+                self._refund_attempt(tid)
                 self.store.transition(tid, S.WAITING_QUOTA, "local 24-hour call budget reached", lease_owner=None)
                 return
             if self.caps[provider_name].attachments == "yes":
@@ -432,6 +433,7 @@ class Orchestrator:
         if k == EventKind.RATE_LIMITED:
             wait = self.quota.rate_limited(pname, terminal.data.get("retry_after"), terminal.text)
             self._close_attempt(attempt_id, "rate_limited")
+            self._refund_attempt(tid)
             self.store.transition(tid, S.WAITING_QUOTA, f"{pname} rate limited; local backoff {int(wait)}s", lease_owner=None)
             self._cooling.add(pname)
             self.notify("quota", f"{pname} rate limited", f"local backoff {int(wait)}s", key=f"quota:{pname}")
@@ -439,6 +441,7 @@ class Orchestrator:
         if k == EventKind.QUOTA_EXHAUSTED:
             self.quota.exhausted(pname, terminal.text)
             self._close_attempt(attempt_id, "quota_exhausted")
+            self._refund_attempt(tid)
             self.store.transition(tid, S.WAITING_QUOTA, f"{pname} quota exhausted; task preserved, no silent downgrade", lease_owner=None)
             self._cooling.add(pname)
             self.notify("quota", f"{pname} quota exhausted", "dependent work is queued; tasks that other providers can handle continue", key=f"quota:{pname}")
@@ -473,10 +476,41 @@ class Orchestrator:
         self._close_attempt(attempt_id, "provider_completed", tail)
         await self._verify_and_finish(tid, t, spec, pname, ws, before, started)
 
+    def _refund_attempt(self, task_id: str) -> None:
+        with self.store.tx() as c:
+            c.execute("UPDATE tasks SET attempts=MAX(0, attempts-1), updated_at=? WHERE id=?", (time.time(), task_id))
+
     def _close_attempt(self, attempt_id, outcome: str, summary: str = "") -> None:
         if attempt_id:
             with self.store.tx() as c:
                 c.execute("UPDATE attempts SET finished=?, outcome=?, summary=? WHERE id=?", (time.time(), outcome, redact(summary)[-4000:], attempt_id))
+
+    @staticmethod
+    def _is_benign_npmrc(path: Path) -> bool:
+        import re
+
+        if path.name != ".npmrc" or path.is_symlink() or not path.is_file():
+            return False
+        try:
+            if path.stat().st_size > 16_384:
+                return False
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        allowed_line = re.compile(
+            r"^(?:engine-strict|strict-peer-dependencies|auto-install-peers|shamefully-hoist|node-linker|"
+            r"prefer-frozen-lockfile|save-exact|audit|fund|loglevel|package-lock|link-workspace-packages|"
+            r"prefer-workspace-packages|hoist|hoist-pattern|public-hoist-pattern|resolution-mode|ignore-scripts|"
+            r"enable-pre-post-scripts|manage-package-manager-versions|package-manager-strict|side-effects-cache|"
+            r"use-node-version)\s*=\s*(?:true|false|[a-zA-Z0-9._-]+)$"
+        )
+        for raw in content.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if not allowed_line.fullmatch(line):
+                return False
+        return True
 
     async def _inspect_workspace(self, tid, ws, before, scope) -> tuple[list[str] | None, list[str]]:
         if ws.mode == "worktree":
@@ -492,9 +526,10 @@ class Orchestrator:
         for f in changed:
             if not in_scope(f, scope):
                 problems.append(f"out-of-scope change: {f}")
-            if is_sensitive_file(f) or ".hybriddev" in Path(f).parts or Path(f).name == "DEVELOPMENT_PROMPT.md" or f.endswith(".log"):
-                problems.append(f"restricted checkpoint path: {f}")
             path = ws.path / f
+            sensitive = is_sensitive_file(f) and not self._is_benign_npmrc(path)
+            if sensitive or ".hybriddev" in Path(f).parts or Path(f).name == "DEVELOPMENT_PROMPT.md" or f.endswith(".log"):
+                problems.append(f"restricted checkpoint path: {f}")
             if path.is_symlink() or not path.resolve().is_relative_to(ws.path.resolve()):
                 problems.append(f"symlink change requires manual inspection: {f}")
             elif path.is_file():

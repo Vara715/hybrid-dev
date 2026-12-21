@@ -119,3 +119,29 @@ def test_failure_excerpt_prefers_real_error_over_deprecation_warnings():
     excerpt = Orchestrator._failure_excerpt(noisy, limit=200)
     assert "Executable doesn't exist" in excerpt
     assert "DeprecationWarning" not in excerpt
+
+
+async def test_instructions_warn_against_reading_dotfiles_in_headless_mode(store, project):
+    cfg, orch = make(store)
+    await orch.start()
+    plan = Plan.model_validate({
+        "mode": "planned",
+        "tasks": [{"id": "safe-read", "title": "Safe read", "description": "implement change", "write_scope": ["src/**"]}],
+    })
+    submit_plan(store, cfg, project, "dotfile guard", plan)
+    seen = []
+    orig = MockProvider.execute
+
+    async def spy(self, req):
+        seen.append(req.instructions)
+        async for ev in orig(self, req):
+            yield ev
+
+    MockProvider.execute = spy
+    try:
+        await orch.run_until_idle()
+    finally:
+        MockProvider.execute = orig
+    assert len(seen) == 1
+    assert ".git" in seen[0] and ".npmrc" in seen[0] and ".env" in seen[0]
+    assert "non-interactive" in seen[0]

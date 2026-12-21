@@ -370,6 +370,9 @@ class Orchestrator:
                 f"\n\nWorkspace write scope (relative globs; DO NOT create or modify any file outside these patterns, "
                 f"and NEVER write DEVELOPMENT_PROMPT.md, .hybriddev/**, *.log, or secret files): "
                 f"{', '.join(spec['write_scope'])}"
+                f"\n\nHeadless tool safety: DO NOT call file-read tools on dotfiles or sensitive metadata such as "
+                f".git, .npmrc, or .env (they trigger permission denials in non-interactive mode); "
+                f"stay strictly inside the workspace directory."
             )
             instr = (
                 spec["description"]

@@ -88,7 +88,7 @@ async def plan_with_agent(
     for attempt in range(MAX_REPAIRS + 1):
         with tempfile.TemporaryDirectory(prefix="hybrid-plan-") as scratch:
             req = ExecutionRequest(task_id=f"{planning_id}-{attempt}", project_id="planning", workspace=Path(scratch), instructions=prompt,
-                                   model=policy.providers[d.provider].preferred_model,
+                                   model=policy.providers[d.provider].model_for("lead"), role="lead",
                                    reasoning_effort=policy.providers[d.provider].reasoning_effort, allowed_scope=[],
                                    permission_policy="read-only", timeout=policy.execution.task_timeout_seconds)
             chunks: list[str] = []

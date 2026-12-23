@@ -34,6 +34,18 @@ async def test_real_antigravity_discovery():
     assert caps.quota_reporting == "no"
 
 
+async def test_real_opencode_discovery_reports_honestly():
+    if not shutil.which("opencode"):
+        pytest.skip("opencode not installed")
+    cfg = load_config(overrides={"providers": {"opencode": {"enabled": True}}})
+    caps = (await Registry(cfg).discover_all())["opencode"]
+    assert caps.installed and caps.version
+    assert caps.quota_reporting == "no"
+    if caps.execution == "automated":
+        assert caps.structured_output == "yes" and caps.agents
+        assert "plan" in caps.agents
+
+
 @pytest.mark.skipif(os.environ.get("HYBRID_REAL_EXEC") != "1", reason="set HYBRID_REAL_EXEC=1 to spend real quota on one tiny task")
 async def test_real_codex_executes_a_tiny_task(project, store):
     from hybriddev.core.models import Plan

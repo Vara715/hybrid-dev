@@ -1,7 +1,7 @@
 # HybridDev
 
-Quota-aware, provider-independent orchestrator for AI coding agents (OpenAI Codex CLI, Google Antigravity, and anything
-you plug in). Deterministic scheduling/routing, isolated git worktrees, verification before success, approval gates,
+Quota-aware, provider-independent orchestrator for AI coding agents (OpenAI Codex CLI, Google Antigravity, OpenCode,
+and anything you plug in). Deterministic scheduling/routing, isolated git worktrees, verification before success, approval gates,
 crash-safe state in one SQLite database shared by the CLI and the daemon/API.
 
 > **Status: ongoing implementation, package version 0.3.0.** See [docs/development/DEVELOPMENT_STATE.md](docs/development/DEVELOPMENT_STATE.md)
@@ -37,6 +37,7 @@ hybrid daemon                                   # authenticated API on 127.0.0.1
 | mock | implemented, tested |
 | Codex CLI | Experimental. Installed discovery, explicit sandbox, model and reasoning requests, stdin and JSONL execution protocol. |
 | Antigravity | Experimental. Sandboxed headless JSON execution on compatible installations. Manual handoff when the requisite controls are unavailable. |
+| OpenCode CLI | Experimental, disabled by default. JSONL execution, read-only `plan` and workspace-write `build`/configured primary agents, never `--auto`. |
 
 "Astra"/"Hydrogen" are not hard-coded; set `providers.<name>.preferred_model` only after verifying identifiers with the provider's own CLI.
 

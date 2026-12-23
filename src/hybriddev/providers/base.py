@@ -26,6 +26,7 @@ class Capabilities(BaseModel):
     sandbox: Support = "unknown"
     quota_reporting: Support = "no"
     models: list[str] = []
+    agents: list[str] = []
     status: Literal["implemented", "experimental", "unsupported", "planned"] = "experimental"
     notes: list[str] = []
 
@@ -51,6 +52,7 @@ class ProviderEvent(BaseModel):
     kind: EventKind
     text: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
+    session_id: str | None = None
 
 
 class ExecutionRequest(BaseModel):
@@ -66,6 +68,7 @@ class ExecutionRequest(BaseModel):
     permission_policy: str = "workspace-write"
     timeout: float = 1800
     session: str | None = None
+    role: Literal["lead", "worker", "reviewer"] | None = None
 
 
 class Provider(ABC):

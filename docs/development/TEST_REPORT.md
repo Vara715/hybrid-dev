@@ -1,5 +1,18 @@
 # Verification
 
+## December 23 OpenCode integration, role-aware model/agent selection, and session reuse
+
+Environment: Arch Linux x86_64, `.venv/bin/python` (Python 3.13), installed OpenCode CLI `1.19.6`. No live provider inference was run.
+
+| Command | Result |
+| --- | --- |
+| `.venv/bin/ruff check src tests/integration/test_opencode_adapter.py` | Passed |
+| `.venv/bin/python -m pytest -q tests/integration/test_opencode_adapter.py -q -rs` | 14 passed |
+| `.venv/bin/python -m pytest -q -rs` | **211 passed, 5 skipped, 1 warning** in 35.91s |
+| `HYBRID_REAL_SMOKE=1 .venv/bin/python -m pytest -q -rs tests/smoke/test_real_providers.py` | 3 passed, 1 skipped (read-only discovery only; `HYBRID_REAL_EXEC` unset) |
+
+Skips: Playwright (`playwright` not installed in `.venv`) and opt-in live provider smoke tests. The real-provider smoke discovery confirmed Codex, Antigravity and OpenCode capability probes without sending a prompt.
+
 ## December 20 auto-batch review, safe preferences API, CLI polish, and dashboard rebuild
 
 | Command | Result |

@@ -24,6 +24,7 @@ class Decision:
     score: float = 0.0
     explanation: list[str] = field(default_factory=list)
     wait: str | None = None  # None | "quota" | "capacity" | "none_eligible" | "manual"
+    role: str = "worker"
 
 
 class Router:
@@ -58,7 +59,7 @@ class Router:
                     critical = False
                 why.append(f"category={cat or cat_key} pinned to {cat_provider}")
         if profile == "manual" and not pinned:
-            return Decision(None, wait="manual", explanation=["profile=manual: task needs an explicit provider assignment"])
+            return Decision(None, wait="manual", role=want, explanation=["profile=manual: task needs an explicit provider assignment"])
 
         eligible: list[tuple[str, float, list[str]]] = []
         blocked_by_quota = blocked_by_capacity = False
@@ -118,8 +119,8 @@ class Router:
                                            f"latency={lat:.2f} preference={pref:.0f} -> score={score:.3f}"]))
         if not eligible:
             wait = "quota" if blocked_by_quota else "capacity" if blocked_by_capacity else "none_eligible"
-            return Decision(None, wait=wait, explanation=why + [f"no eligible provider (wait={wait}); not downgrading silently"])
+            return Decision(None, wait=wait, role=want, explanation=why + [f"no eligible provider (wait={wait}); not downgrading silently"])
         eligible.sort(key=lambda e: (-e[1], e[0]))  # deterministic tie-break by name
         best = eligible[0]
         return Decision(best[0], best[1], why + [f"want role={want} critical={critical} profile={profile}"]
-                        + [e[2][0] for e in eligible] + [f"selected {best[0]}"])
+                        + [e[2][0] for e in eligible] + [f"selected {best[0]}"], role=want)

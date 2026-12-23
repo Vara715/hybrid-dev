@@ -172,8 +172,9 @@ async def run_review_batch(
             project_id="review",
             workspace=Path(scratch),
             instructions=prompt,
-            model=run_cfg.providers[d.provider].preferred_model,
+            model=run_cfg.providers[d.provider].model_for("reviewer"),
             reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
+            role="reviewer",
             allowed_scope=[],
             permission_policy="read-only",
             timeout=run_cfg.execution.task_timeout_seconds,
@@ -261,8 +262,8 @@ async def run_review(orch, run_cfg, tid: str, spec: dict, ws, changed: list[str]
     terminal = None
     with tempfile.TemporaryDirectory(prefix="hybrid-review-") as scratch:
         req = ExecutionRequest(task_id=f"{tid}-review", project_id="review", workspace=Path(scratch), instructions=prompt,
-                               model=run_cfg.providers[d.provider].preferred_model, reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
-                               allowed_scope=[], permission_policy="read-only",
+                               model=run_cfg.providers[d.provider].model_for("reviewer"), reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
+                               role="reviewer", allowed_scope=[], permission_policy="read-only",
                                timeout=run_cfg.execution.task_timeout_seconds)
         cfg = run_cfg.providers[d.provider]
         slot = provider_slot(orch.store.path, d.provider, cfg.max_concurrency)

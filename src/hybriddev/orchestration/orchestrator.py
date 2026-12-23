@@ -292,7 +292,7 @@ class Orchestrator:
             per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
             self._provider_of[t["id"]] = d.provider
             per_run[t["run_id"]] = per_run.get(t["run_id"], 0) + 1
-            task = asyncio.create_task(self._execute(t["id"], d.provider, slot, cfg))
+            task = asyncio.create_task(self._execute(t["id"], d.provider, slot, cfg, d.role))
             task.add_done_callback(lambda done, lock=slot: lock.release())
             self._running[t["id"]] = task
             progress = True
@@ -318,11 +318,14 @@ class Orchestrator:
             await asyncio.sleep(lease_seconds / 3)
             self.store.set_fields(tid, lease_expires=time.time() + lease_seconds)
 
-    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock, cfg: Config) -> None:
+    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock, cfg: Config, role: str = "worker") -> None:
         t = self.store.task(tid)
         spec = json.loads(t["spec"])
         root = self._project_root(t["project_id"])
         provider = self.registry.providers[provider_name]
+        role = role if role in ("lead", "worker", "reviewer") else "worker"
+        pcfg = cfg.providers[provider_name]
+        model = pcfg.model_for(role)
         hb = asyncio.create_task(self._heartbeat(tid, cfg.execution.lease_seconds))
         started = time.time()
         attempt_id = None
@@ -343,14 +346,14 @@ class Orchestrator:
                         self.store.meta_set(f"target/{tid}", ws.target)
                     self.store.meta_set(f"dependencies/{tid}", json.dumps(inherited))
             self.store.set_fields(tid, workspace=str(ws.path), branch=ws.branch, base_commit=ws.base_commit,
-                                  attempts=t["attempts"] + 1, assigned_model=cfg.providers[provider_name].preferred_model)
+                                  attempts=t["attempts"] + 1, assigned_model=model)
             if ws.user_changes_present:
                 self.store.emit("workspace.user_changes", t["run_id"], tid,
                                 {"note": "uncommitted user changes in project root are untouched; task worktree starts from HEAD"})
             self.store.transition(tid, S.RUNNING, f"started on {provider_name} ({ws.mode})")
             with self.store.tx() as c:
                 cur = c.execute("INSERT INTO attempts(task_id,provider,model,started) VALUES(?,?,?,?)",
-                                (tid, provider_name, cfg.providers[provider_name].preferred_model, started))
+                                (tid, provider_name, model, started))
                 attempt_id = cur.lastrowid
             mode = self.store.one("SELECT mode FROM runs WHERE id=?", (t["run_id"],))["mode"]
             direct = mode == "direct" and not spec.get("files")
@@ -379,16 +382,21 @@ class Orchestrator:
                 + scope_note
                 + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
             )
+            resume_session = self._resume_session(tid, provider_name, ws)
             req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
-                                   model=cfg.providers[provider_name].preferred_model, reasoning_effort=cfg.providers[provider_name].reasoning_effort,
+                                   model=model, reasoning_effort=pcfg.reasoning_effort, role=role, session=resume_session,
                                    allowed_scope=spec["write_scope"],
                                    timeout=cfg.execution.task_timeout_seconds)
             terminal = None
+            run_session: str | None = None
             output_tail: list[str] = []
 
             async def consume() -> None:
-                nonlocal terminal
+                nonlocal terminal, run_session
                 async for ev in provider.execute(req):
+                    sid = ev.session_id or ev.data.get("session_id")
+                    if isinstance(sid, str) and sid and len(sid) <= 200 and all(ord(c) >= 32 for c in sid):
+                        run_session = sid
                     if ev.kind == EventKind.OUTPUT:
                         output_tail.append(redact(ev.text)[-4000:])
                         del output_tail[:-50]
@@ -411,6 +419,8 @@ class Orchestrator:
             else:
                 await asyncio.wait_for(consume(), timeout=req.timeout)
             slot.release()
+            if terminal is not None and terminal.kind == EventKind.COMPLETED and run_session and self.caps.get(provider_name) and self.caps[provider_name].session_resume == "yes":
+                self.store.meta_set(f"provider_session/{tid}/{provider_name}", json.dumps({"id": run_session, "workspace": str(ws.path)}))
             await self._after_provider(tid, t, spec, provider_name, ws, before, terminal, started, attempt_id, "\n".join(output_tail))
         except asyncio.CancelledError:
             self._close_attempt(attempt_id, "cancelled" if tid in self._cancel_requested else "interrupted")
@@ -427,6 +437,20 @@ class Orchestrator:
             hb.cancel()
             self._running.pop(tid, None)
             self._provider_of.pop(tid, None)
+
+    def _resume_session(self, tid: str, provider_name: str, ws) -> str | None:
+        caps = self.caps.get(provider_name)
+        t = self.store.task(tid)
+        if t["attempts"] <= 0 or caps is None or caps.session_resume != "yes":
+            return None
+        try:
+            saved = json.loads(self.store.meta_get(f"provider_session/{tid}/{provider_name}") or "{}")
+        except (TypeError, ValueError):
+            return None
+        sid = saved.get("id") if isinstance(saved, dict) else None
+        if saved.get("workspace") != str(ws.path) or not isinstance(sid, str) or not 0 < len(sid) <= 200:
+            return None
+        return sid if all(ord(c) >= 32 for c in sid) else None
 
     async def _after_provider(self, tid, t, spec, pname, ws, before, terminal, started, attempt_id, tail) -> None:
         run_id = t["run_id"]

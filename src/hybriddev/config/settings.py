@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
 import platformdirs
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 class Strict(BaseModel):
@@ -23,6 +24,35 @@ class ProviderCfg(Strict):
     max_concurrency: int = Field(1, ge=1, le=16)
     roles: list[Literal["lead", "worker", "reviewer"]] = ["worker"]
     quota_cost: float = Field(1.0, ge=0, le=2)  # relative scarcity; used by quota-saving routing
+    agent: str | None = Field(None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$")
+    role_agents: dict[Literal["lead", "worker", "reviewer"], str] = Field(default_factory=dict)
+    role_models: dict[Literal["lead", "worker", "reviewer"], str] = Field(default_factory=dict)
+
+    @field_validator("role_agents")
+    @classmethod
+    def validate_role_agents(cls, value: dict[str, str]) -> dict[str, str]:
+        for agent in value.values():
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}", agent):
+                raise ValueError(f"invalid native agent name {agent!r}")
+        return value
+
+    @field_validator("role_models")
+    @classmethod
+    def validate_role_models(cls, value: dict[str, str]) -> dict[str, str]:
+        for model in value.values():
+            if not model or len(model) > 200 or any(c.isspace() or ord(c) < 32 for c in model) or model.startswith("-"):
+                raise ValueError(f"invalid model identifier {model!r}")
+        return value
+
+    def model_for(self, role: Literal["lead", "worker", "reviewer"] | None = None) -> str | None:
+        if role is not None and role in self.role_models:
+            return self.role_models[role]
+        return self.preferred_model
+
+    def agent_for(self, role: Literal["lead", "worker", "reviewer"] | None = None) -> str | None:
+        if role is not None and role in self.role_agents:
+            return self.role_agents[role]
+        return self.agent
 
 
 class Optimization(Strict):
@@ -105,6 +135,7 @@ def _default_providers() -> dict[str, ProviderCfg]:
     return {
         "codex": ProviderCfg(executable="codex", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=1.0),
         "antigravity": ProviderCfg(executable="agy", roles=["worker"], max_concurrency=2, quota_cost=0.5),
+        "opencode": ProviderCfg(enabled=False, executable="opencode", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=0.75),
         "mock": ProviderCfg(enabled=False, executable="mock", roles=["lead", "worker", "reviewer"], max_concurrency=4, quota_cost=0.0),
     }
 

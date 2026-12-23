@@ -44,5 +44,8 @@ def constrain_settings(cfg: Config, host: Config, submitted: dict | None) -> Con
             provider.quota_cost = original.quota_cost
             provider.preferred_model = original.preferred_model
             provider.reasoning_effort = original.reasoning_effort
+            provider.agent = original.agent
+            provider.role_agents = dict(original.role_agents)
+            provider.role_models = dict(original.role_models)
         cfg.providers[name] = provider
     return cfg

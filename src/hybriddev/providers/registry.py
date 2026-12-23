@@ -8,9 +8,10 @@ from hybriddev.providers.antigravity import AntigravityProvider
 from hybriddev.providers.base import Capabilities, Provider
 from hybriddev.providers.codex import CodexProvider
 from hybriddev.providers.mock import MockProvider
+from hybriddev.providers.opencode import OpenCodeProvider
 
 _FACTORIES: dict[str, Callable[..., Provider]] = {
-    "codex": CodexProvider, "antigravity": AntigravityProvider, "mock": MockProvider,
+    "codex": CodexProvider, "antigravity": AntigravityProvider, "opencode": OpenCodeProvider, "mock": MockProvider,
 }
 
 

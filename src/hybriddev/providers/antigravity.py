@@ -21,7 +21,7 @@ def _failure(message: str) -> EventKind:
     message = message.lower()
     if re.search(r"authentication required|not (?:logged|signed) in|unauthenticated", message):
         return EventKind.AUTH_REQUIRED
-    if re.search(r"quota exhausted|quota exceeded|exceeded.{0,30}quota|out of (?:ai )?credits", message):
+    if re.search(r"quota (?:exhausted|exceeded|reached)|exceeded.{0,30}quota|out of (?:ai )?credits", message):
         return EventKind.QUOTA_EXHAUSTED
     if re.search(r"too many requests|rate.limit|\b429\b", message):
         return EventKind.RATE_LIMITED

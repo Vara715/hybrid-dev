@@ -23,6 +23,7 @@ HELP = """
     ("WAITING", 0, "", EventKind.NEEDS_INPUT),
     ("INTERRUPTED", 1, "", EventKind.INTERRUPTED),
     ("ERROR", 1, "quota exhausted", EventKind.QUOTA_EXHAUSTED),
+    ("ERROR", 1, "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 64h56m15s.", EventKind.QUOTA_EXHAUSTED),
     ("ERROR", 1, "authentication required", EventKind.AUTH_REQUIRED),
     ("ERROR", 1, "429 too many requests", EventKind.RATE_LIMITED),
     ("SUCCESS", 1, "", EventKind.FAILED),
@@ -86,7 +87,8 @@ async def test_hybrid_run_routes_isolates_verifies_and_merges(store, project, tm
 
     monkeypatch.setattr(antigravity, "run_capture", capture)
     cfg = load_config(overrides={"providers": {"codex": {"executable": fake_codex},
-                                              "antigravity": {"executable": sys.executable}}})
+                                              "antigravity": {"executable": sys.executable},
+                                              "opencode": {"enabled": False}, "mock": {"enabled": False}}})
     orch = Orchestrator(store, cfg, Registry(cfg))
     def task(key, file, text, complexity):
         return {"id": key, "description": key, "title": key, "complexity": complexity, "write_scope": [file],

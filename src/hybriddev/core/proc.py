@@ -54,7 +54,8 @@ async def run_capture(argv: list[str], cwd: Path | None = None, timeout: float =
 
     def work() -> tuple[int, str, str]:
         try:
-            p = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+            env = dict(os.environ, PWD=str(cwd)) if cwd and os.name == "posix" else None
+            p = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix")
         except (FileNotFoundError, PermissionError, NotADirectoryError) as e:
             return 127, "", str(e)
@@ -117,7 +118,8 @@ async def stream_lines(argv: list[str], cwd: Path | None = None, *, input_text: 
             if source is not None:
                 source.write(input_text.encode("utf-8"))
                 source.seek(0)
-            p = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, stdin=source or subprocess.DEVNULL,
+            env = dict(os.environ, PWD=str(cwd)) if cwd and os.name == "posix" else None
+            p = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, env=env, stdin=source or subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix")
         except (FileNotFoundError, PermissionError, NotADirectoryError) as e:
             put(("err", str(e)))

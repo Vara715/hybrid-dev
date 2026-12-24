@@ -22,7 +22,7 @@ FAKE = textwrap.dedent('''
     if a == ["--help"]:
         print("Commands:\\n  opencode run [message..]\\n  opencode models [provider]\\n  opencode agent\\n  opencode providers", file=sys.stderr); sys.exit(0)
     if a == ["run", "--help"]:
-        print("opencode run [message..]\\n  --format choices: default, json\\n  --agent [string]\\n  --model [string]\\n  --session [string]\\n  --file [array]\\n  --variant [string]\\n  --auto dangerous", file=sys.stderr); sys.exit(0)
+        print("opencode run [message..]\\n  --format choices: default, json\\n  --agent [string]\\n  --dir [string]\\n  --model [string]\\n  --session [string]\\n  --file [array]\\n  --variant [string]\\n  --auto dangerous", file=sys.stderr); sys.exit(0)
     if a == ["models"]:
         print("opencode/free-alpha\\nopencode/free-beta"); sys.exit(0)
     if a == ["models", "--verbose"]:
@@ -190,6 +190,7 @@ async def test_execute_uses_plan_for_read_only_and_build_for_workspace_write(tmp
     assert cwd == tmp_path and prompt == "secret prompt\n\nctx"
     assert argv[0].endswith("fake_opencode.py") or argv[0].endswith("opencode") or "opencode" in argv[0]
     assert argv[1:6] == ["run", "--format", "json", "--agent", "plan"]
+    assert argv[argv.index("--dir") + 1] == str(tmp_path)
     assert argv[argv.index("--model") + 1] == "opencode/free-alpha"
     assert argv[argv.index("--variant") + 1] == "high"
     assert argv[argv.index("--session") + 1] == "ses_old"

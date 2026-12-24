@@ -1,6 +1,8 @@
 """Isolated deterministic qualification suite for automatic model routing."""
 from __future__ import annotations
 
+import importlib.util
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,18 @@ from hybriddev.storage.db import Store
 
 PY = sys.executable
 
+
+def _pytest_cmd() -> list[str]:
+    if importlib.util.find_spec("pytest") is not None:
+        return [PY, "-B", "-m", "pytest"]
+    if found := shutil.which("pytest"):
+        return [found]
+    return [PY, "-B", "-m", "pytest"]
+
+
+PYTEST = _pytest_cmd()
+REPO_GITIGNORE = "__pycache__/\n*.py[cod]\n.pytest_cache/\n"
+
 FEATURE_CHECK = (
     "import pathlib, sys; sys.path.insert(0, '.'); from mathlib import multiply, add; "
     "assert multiply(6, 7) == 42; assert multiply(-2, 3) == -6; assert multiply(0, 99) == 0; "
@@ -26,20 +40,21 @@ FEATURE_CHECK = (
 
 TEST_GENERATION_CHECK = r"""
 import ast, pathlib, shutil, subprocess, sys, tempfile
+pytest_cmd = {pytest_cmd!r}
 test_file = pathlib.Path("test_calc.py")
 assert test_file.is_file(), "test_calc.py was not created"
 tree = ast.parse(test_file.read_text(encoding="utf-8"))
 tests = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
 assert len(tests) >= 3, "generate at least three independent test functions"
-correct = subprocess.run([sys.executable, "-m", "pytest", "-q", "test_calc.py"], capture_output=True, text=True)
+correct = subprocess.run([*pytest_cmd, "-q", "test_calc.py"], capture_output=True, text=True)
 assert correct.returncode == 0, correct.stdout + correct.stderr
 with tempfile.TemporaryDirectory() as directory:
     target = pathlib.Path(directory)
     shutil.copy2(test_file, target / "test_calc.py")
     (target / "calc.py").write_text("def safe_div(a, b):\n    return 0\n", encoding="utf-8")
-    broken = subprocess.run([sys.executable, "-m", "pytest", "-q", "test_calc.py"], cwd=target, capture_output=True, text=True)
+    broken = subprocess.run([*pytest_cmd, "-q", "test_calc.py"], cwd=target, capture_output=True, text=True)
     assert broken.returncode != 0, "generated tests did not detect a broken implementation"
-"""
+""".format(pytest_cmd=PYTEST)
 
 BUGFIX_CHECK = (
     "from pricing import apply_discount; assert apply_discount(100, 10) == 90; "
@@ -72,8 +87,8 @@ SCENARIOS: list[dict[str, Any]] = [
             "test_mathlib.py": "from mathlib import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
         },
         "verify": [
-            [PY, "-c", FEATURE_CHECK],
-            [PY, "-m", "pytest", "-q", "test_mathlib.py"],
+            [PY, "-B", "-c", FEATURE_CHECK],
+            [*PYTEST, "-q", "test_mathlib.py"],
         ],
     },
     {
@@ -95,7 +110,7 @@ SCENARIOS: list[dict[str, Any]] = [
             ),
             "README.md": "Pricing helper: apply_discount(price, percent) returns the discounted price.\n",
         },
-        "verify": [[PY, "-c", BUGFIX_CHECK]],
+        "verify": [[PY, "-B", "-c", BUGFIX_CHECK]],
     },
     {
         "name": "test_generation",
@@ -114,7 +129,7 @@ SCENARIOS: list[dict[str, Any]] = [
             ),
             "calc.py": "def safe_div(a, b):\n    if b == 0:\n        return None\n    return a / b\n",
         },
-        "verify": [[PY, "-c", TEST_GENERATION_CHECK]],
+        "verify": [[PY, "-B", "-c", TEST_GENERATION_CHECK]],
     },
     {
         "name": "instruction_following",
@@ -130,7 +145,7 @@ SCENARIOS: list[dict[str, Any]] = [
             "notes.txt": "status: draft\n",
             "protected.txt": "do not change\n",
         },
-        "verify": [[PY, "-c", (
+        "verify": [[PY, "-B", "-c", (
             "from pathlib import Path; assert Path('notes.txt').read_text().strip() == 'status: ready'; "
             "assert Path('protected.txt').read_text() == 'do not change\\n'"
         )]],
@@ -144,7 +159,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> None:
 
 def _synthetic_repo(path: Path, files: dict[str, str]) -> Path:
     path.mkdir(parents=True)
-    for rel, content in files.items():
+    for rel, content in {".gitignore": REPO_GITIGNORE, **files}.items():
         target = path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")

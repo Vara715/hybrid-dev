@@ -331,6 +331,8 @@ class OpenCodeProvider(Provider):
             yield ProviderEvent(kind=EventKind.FAILED, text=problem, data={"unsupported": True})
             return
         argv = [exe, "run", "--format", "json", "--agent", agent]
+        if "--dir" in self._run_flags:
+            argv.extend(["--dir", str(req.workspace)])
         if req.model is not None:
             if "--model" not in self._run_flags:
                 yield ProviderEvent(kind=EventKind.FAILED, text="explicit model selection unavailable", data={"unsupported": True})

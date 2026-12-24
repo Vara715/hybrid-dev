@@ -341,7 +341,19 @@ class OpenCodeProvider(Provider):
             if "--variant" not in self._run_flags:
                 yield ProviderEvent(kind=EventKind.FAILED, text="reasoning effort unavailable", data={"unsupported": True})
                 return
-            argv.extend(["--variant", effort])
+            details = caps.model_details.get(req.model) if req.model else None
+            variants = details.get("variants") if isinstance(details, dict) else None
+            if isinstance(variants, list):
+                if effort in variants:
+                    selected_effort: str | None = effort
+                elif effort == "max":
+                    selected_effort = next((v for v in ("xhigh", "high") if v in variants), None)
+                else:
+                    selected_effort = None
+            else:
+                selected_effort = effort
+            if selected_effort:
+                argv.extend(["--variant", selected_effort])
         if req.session:
             if "--session" not in self._run_flags:
                 yield ProviderEvent(kind=EventKind.FAILED, text="session resume unavailable", data={"unsupported": True})

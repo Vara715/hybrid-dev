@@ -33,6 +33,7 @@ FAKE = textwrap.dedent('''
                 "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
                 "capabilities": {"toolcall": True, "reasoning": True, "input": {"text": True, "image": True}},
                 "limit": {"context": 128000},
+                "variants": {"low": {}, "high": {}, "max": {}},
                 "status": "active",
             }))
         sys.exit(0)
@@ -134,6 +135,30 @@ def test_resolve_executable_checks_npm_global_bin(tmp_path, monkeypatch):
     monkeypatch.setattr(opencode.Path, "home", classmethod(lambda cls: tmp_path))
     assert opencode._resolve_executable("opencode") == str(exe)
     assert opencode._resolve_executable(str(tmp_path / "missing" / "opencode")) is None
+
+
+async def test_variant_selection_adapts_to_model_metadata(tmp_path, monkeypatch):
+    cfg = cfg_for(make_fake(tmp_path), reasoning_effort="max").providers["opencode"]
+    adapter = OpenCodeProvider("opencode", cfg)
+    caps = await adapter.discover()
+    caps.model_details["opencode/deepseek"] = {"variants": ["high", "low", "max"]}
+    caps.model_details["opencode/vl"] = {"variants": ["high", "low", "xhigh"]}
+    caps.model_details["opencode/novar"] = {"variants": []}
+    seen = []
+
+    async def stream(argv, cwd, *, input_text):
+        seen.append(argv)
+        yield "out", json.dumps({"type": "step_finish", "sessionID": "ses_v", "part": {"type": "step-finish", "reason": "stop"}})
+        yield "exit", "0"
+
+    monkeypatch.setattr(opencode, "stream_lines", stream)
+    for model in ("opencode/deepseek", "opencode/vl", "opencode/novar"):
+        req = ExecutionRequest(task_id="t", project_id="p", workspace=tmp_path, instructions="x", model=model)
+        events = [ev async for ev in adapter.execute(req)]
+        assert events[-1].kind == EventKind.COMPLETED
+    assert seen[0][seen[0].index("--variant") + 1] == "max"
+    assert seen[1][seen[1].index("--variant") + 1] == "xhigh"
+    assert "--variant" not in seen[2]
 
 
 async def test_execute_uses_plan_for_read_only_and_build_for_workspace_write(tmp_path, monkeypatch):

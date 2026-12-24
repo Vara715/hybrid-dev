@@ -30,6 +30,7 @@ def plan(**extra):
 
 def cfg_with_echo():
     return load_config(overrides={"providers": {"codex": {"enabled": False}, "antigravity": {"enabled": False},
+                                                 "opencode": {"enabled": False},
                                                  "echo": {"executable": "echo", "roles": ["worker"]}}})
 
 
@@ -72,7 +73,8 @@ async def test_provider_plugin_works_without_touching_scheduler(store, project):
 
 async def test_verifier_plugin_blocks_success(store, project):
     loader.trust(EX / "no_todo_verifier.py")
-    cfg = load_config(overrides={"providers": {"codex": {"enabled": False}, "antigravity": {"enabled": False}, "mock": {"enabled": True}},
+    cfg = load_config(overrides={"providers": {"codex": {"enabled": False}, "antigravity": {"enabled": False},
+                                               "opencode": {"enabled": False}, "mock": {"enabled": True}},
                                  "execution": {"max_attempts": 1}, "routing": {"automatic_fallback": False}})
     orch = Orchestrator(store, cfg, Registry(cfg))
     await orch.start()

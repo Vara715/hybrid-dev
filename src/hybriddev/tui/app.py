@@ -108,6 +108,8 @@ class HybridDashboard(App):
                 yield DataTable(id="approvals", cursor_type="row")
             with TabPane("Providers", id="tab-prov"):
                 yield DataTable(id="providers", cursor_type="row")
+            with TabPane("Models", id="tab-models"):
+                yield DataTable(id="models", cursor_type="row")
             with TabPane("Quota", id="tab-quota"):
                 yield DataTable(id="quota", cursor_type="row")
             with TabPane("Analytics", id="tab-stats"):
@@ -119,6 +121,7 @@ class HybridDashboard(App):
         self.query_one("#tasks", DataTable).add_columns("key", "state", "provider", "try", "deps")
         self.query_one("#approvals", DataTable).add_columns("id", "task", "action", "risk", "status", "description")
         self.query_one("#providers", DataTable).add_columns("provider", "installed", "execution", "status", "notes")
+        self.query_one("#models", DataTable).add_columns("provider", "model", "pricing", "qualified", "experimental", "enabled", "reliability", "cooldown")
         self.query_one("#quota", DataTable).add_columns("provider", "available", "reason", "confirmed by provider")
         self.query_one("#stats", DataTable).add_columns("provider", "category", "n", "weighted verified success", "avg s")
         self.refresh_all()
@@ -178,6 +181,18 @@ class HybridDashboard(App):
         self._fill(self.query_one("#providers", DataTable), [
             (k, (k, str(v.installed), v.execution, v.status, "; ".join(v.notes)[:80])) for k, v in caps.items()])
         now = time.time()
+        model_rows = []
+        for m in st.q("SELECT * FROM model_registry ORDER BY provider, model"):
+            until = m["rate_limited_until"]
+            cooldown = "-" if not until or until <= now else f"{int(until - now)}s"
+            model_rows.append((f"{m['provider']}/{m['model']}", (
+                m["provider"], m["model"], m["pricing_status"], "yes" if m["qualified"] else "no",
+                "yes" if m["experimental"] else "no", "yes" if m["enabled"] else "no",
+                "-" if m["reliability"] is None else f"{m['reliability']:.2f}", cooldown)))
+        self._fill(self.query_one("#models", DataTable), model_rows)
+        from hybriddev.orchestration.router import active_brain
+        from hybriddev.quota.manager import QuotaManager
+        brain = active_brain(self.store, self.cfg, caps, self.orch.quota if self.orch else QuotaManager(self.store))
         qrows = []
         for r in st.q("SELECT provider, kind, until, MAX(id) FROM quota_obs GROUP BY provider"):
             avail = r["until"] is not None and r["until"] <= now and r["kind"] != "auth_required"
@@ -201,7 +216,9 @@ class HybridDashboard(App):
                 self.notify(n["title"], severity="warning" if n["kind"] in ("task_failed", "quota", "auth_required", "merge_conflict") else "information")
         self._booted = True
         self.update_detail()
-        self.sub_title = f"{len(runs)} runs | {time.strftime('%H:%M:%S')}" + (f" | {self.status_line}" if self.status_line else "")
+        brain_label = brain["provider"] or "none"
+        self.sub_title = (f"{len(runs)} runs | brain: {brain_label} | {time.strftime('%H:%M:%S')}"
+                          + (f" | {self.status_line}" if self.status_line else ""))
 
     # ---------- selection helpers ----------
     def _selected(self, table_id: str) -> str | None:

@@ -136,16 +136,20 @@ async def run_review_batch(
              "provider_policy": items[0][1].get("provider_policy")}
     profile = run_profile if run_profile != "manual" else "balanced"
     router = Router(run_cfg, orch.store, orch.quota)
+    impl_models = {tid: orch.store.task(tid)["assigned_model"] for tid, *_ in items}
     d = router.route(rspec, orch.caps, running, profile, exclude=impls, strict_role=True)
-    same_set: set[str] = set()
+    if d.provider is None:
+        excluded_models: dict[str, set[str]] = {}
+        for tid, _, _, _, impl, _ in items:
+            if impl_models.get(tid):
+                excluded_models.setdefault(impl, set()).add(impl_models[tid])
+        d = router.route(rspec, orch.caps, running, profile, strict_role=True, exclude_models=excluded_models)
     if d.provider is None:
         d = router.route(rspec, orch.caps, running, profile, strict_role=True)
-        if d.provider is not None:
-            same_set = {tid for tid, _, _, _, impl, _ in items if impl == d.provider}
     with orch.store.tx() as c:
         for tid, *_ in items:
-            c.execute("INSERT INTO routing_decisions(task_id,provider,score,explanation,ts) VALUES(?,?,?,?,?)",
-                      (tid, d.provider, d.score, json.dumps(["batch_review: " + e for e in d.explanation]), time.time()))
+            c.execute("INSERT INTO routing_decisions(task_id,provider,model,score,explanation,ts) VALUES(?,?,?,?,?,?)",
+                      (tid, d.provider, d.model, d.score, json.dumps(["batch_review: " + e for e in d.explanation]), time.time()))
     if d.provider is None:
         note = "no eligible reviewer: " + "; ".join(d.explanation)[:300]
         return {tid: _record(orch, tid, attempt, ReviewOutcome("unavailable", note=note)) for tid, _, _, _, _, attempt in items}
@@ -172,7 +176,7 @@ async def run_review_batch(
             project_id="review",
             workspace=Path(scratch),
             instructions=prompt,
-            model=run_cfg.providers[d.provider].model_for("reviewer"),
+            model=d.model if d.model is not None else run_cfg.providers[d.provider].model_for("reviewer"),
             reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
             role="reviewer",
             allowed_scope=[],
@@ -220,12 +224,14 @@ async def run_review_batch(
         except json.JSONDecodeError:
             parsed_map = {}
     outcomes: dict[str, ReviewOutcome] = {}
-    for tid, _, _, _, _, attempt in items:
+    for tid, _, _, _, impl, attempt in items:
         verdict = _validate_verdict(parsed_map.get(tid))
         if verdict is None:
             outcomes[tid] = _record(orch, tid, attempt, ReviewOutcome("unavailable", provider=d.provider, note="missing or invalid verdict in batch response"))
         else:
-            note = "reviewed by the same provider that implemented it (no other reviewer available)" if tid in same_set else ""
+            impl_model = impl_models.get(tid)
+            same = d.provider == impl and (not impl_model or d.model == impl_model)
+            note = "reviewed by the same provider that implemented it (no other reviewer available)" if same else ""
             outcomes[tid] = _record(orch, tid, attempt, ReviewOutcome(verdict[0], verdict[1], d.provider, note))
     return outcomes
 
@@ -240,14 +246,19 @@ async def run_review(orch, run_cfg, tid: str, spec: dict, ws, changed: list[str]
              "provider_policy": spec.get("provider_policy")}
     profile = run_profile if run_profile != "manual" else "balanced"
     router = Router(run_cfg, orch.store, orch.quota)
+    impl_model = orch.store.task(tid)["assigned_model"]
     d = router.route(rspec, orch.caps, running, profile, exclude={impl_provider}, strict_role=True)
     same = False
     if d.provider is None:
+        excluded_models = {impl_provider: {impl_model}} if impl_model else None
+        d = router.route(rspec, orch.caps, running, profile, strict_role=True, exclude_models=excluded_models)
+    if d.provider is None:
         d = router.route(rspec, orch.caps, running, profile, strict_role=True)
-        same = d.provider is not None
+    if d.provider is not None:
+        same = d.provider == impl_provider and (not impl_model or d.model == impl_model)
     with orch.store.tx() as c:
-        c.execute("INSERT INTO routing_decisions(task_id,provider,score,explanation,ts) VALUES(?,?,?,?,?)",
-                  (tid, d.provider, d.score, json.dumps(["review: " + e for e in d.explanation]), time.time()))
+        c.execute("INSERT INTO routing_decisions(task_id,provider,model,score,explanation,ts) VALUES(?,?,?,?,?,?)",
+                  (tid, d.provider, d.model, d.score, json.dumps(["review: " + e for e in d.explanation]), time.time()))
     if d.provider is None:
         return _record(orch, tid, attempt, ReviewOutcome("unavailable", note="no eligible reviewer: " + "; ".join(d.explanation)[:300]))
     if orch.caps[d.provider].execution != "automated":
@@ -262,7 +273,8 @@ async def run_review(orch, run_cfg, tid: str, spec: dict, ws, changed: list[str]
     terminal = None
     with tempfile.TemporaryDirectory(prefix="hybrid-review-") as scratch:
         req = ExecutionRequest(task_id=f"{tid}-review", project_id="review", workspace=Path(scratch), instructions=prompt,
-                               model=run_cfg.providers[d.provider].model_for("reviewer"), reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
+                               model=d.model if d.model is not None else run_cfg.providers[d.provider].model_for("reviewer"),
+                               reasoning_effort=run_cfg.providers[d.provider].reasoning_effort,
                                role="reviewer", allowed_scope=[], permission_policy="read-only",
                                timeout=run_cfg.execution.task_timeout_seconds)
         cfg = run_cfg.providers[d.provider]

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 from hybriddev.core.proc import run_capture, stream_lines
 from hybriddev.providers.base import Capabilities, EventKind, ExecutionRequest, Provider, ProviderEvent
@@ -20,6 +22,81 @@ _MODEL_LINE = re.compile(r"^[A-Za-z0-9_.:@+-]+(?:/[A-Za-z0-9_.:@+-]+)+$")
 
 def _strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
+
+
+def _number(value: object) -> float | None:
+    import math
+
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _model_metadata(model: str, obj: dict) -> dict:
+    cost = obj.get("cost") if isinstance(obj.get("cost"), dict) else {}
+    input_cost, output_cost = _number(cost.get("input")), _number(cost.get("output"))
+    pricing = "unknown"
+    if input_cost is not None and output_cost is not None:
+        unknown_cache = False
+        values = [input_cost, output_cost]
+        cache = cost.get("cache") if isinstance(cost.get("cache"), dict) else {}
+        for key in ("read", "write"):
+            if key in cache:
+                parsed = _number(cache[key])
+                if parsed is None:
+                    unknown_cache = True
+                else:
+                    values.append(parsed)
+        if unknown_cache:
+            pricing = "unknown"
+        elif all(v == 0 for v in values):
+            pricing = "verified_free"
+        elif any(v > 0 for v in values):
+            pricing = "verified_paid"
+    caps = obj.get("capabilities") if isinstance(obj.get("capabilities"), dict) else {}
+    def support(value: object) -> str:
+        return "yes" if value is True else "no" if value is False else "unknown"
+    inputs = caps.get("input") if isinstance(caps.get("input"), dict) else {}
+    input_types = [name for name, enabled in inputs.items() if enabled is True] or ["text"]
+    limit = obj.get("limit") if isinstance(obj.get("limit"), dict) else {}
+    context = limit.get("context")
+    variants = obj.get("variants") if isinstance(obj.get("variants"), dict) else {}
+    return {
+        "name": obj.get("name") if isinstance(obj.get("name"), str) else None,
+        "pricing_status": pricing,
+        "free": pricing == "verified_free",
+        "tool_calling": support(caps.get("toolcall")),
+        "reasoning": support(caps.get("reasoning")),
+        "input_types": input_types,
+        "context_limit": context if type(context) is int and context > 0 else None,
+        "variants": sorted(variants),
+        "provider_status": obj.get("status") if isinstance(obj.get("status"), str) else None,
+        "release_date": obj.get("release_date") if isinstance(obj.get("release_date"), str) else None,
+    }
+
+
+def parse_model_catalog(text: str) -> tuple[list[str], dict[str, dict]]:
+    cleaned = _strip_ansi(text)
+    matches = list(re.finditer(r"(?m)^\s*([A-Za-z0-9_.:@+-]+/[A-Za-z0-9_.:@+-]+)\s*$", cleaned))
+    models: list[str] = []
+    details: dict[str, dict] = {}
+    decoder = json.JSONDecoder()
+    for index, match in enumerate(matches):
+        model = match.group(1)
+        if model not in models:
+            models.append(model)
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(cleaned)
+        segment = cleaned[match.end():end]
+        brace = segment.find("{")
+        if brace < 0:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(segment[brace:])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            details[model] = _model_metadata(model, obj)
+    return models, details
 
 
 def classify_failure(message: str, error_name: str = "") -> EventKind:
@@ -99,6 +176,24 @@ def _token_usage(part: dict) -> dict[str, int | float]:
     return data
 
 
+def _resolve_executable(executable: str) -> str | None:
+    """Resolve an executable from PATH, falling back to common user-local npm/bin directories."""
+    if found := shutil.which(executable):
+        return found
+    if os.sep in executable or (os.altsep and os.altsep in executable):
+        return None
+    home = Path.home()
+    candidates = [executable]
+    if os.name == "nt" and not Path(executable).suffix:
+        candidates = [executable + ext for ext in (".cmd", ".exe", ".bat")]
+    for directory in (home / ".npm-global" / "bin", home / ".local" / "bin"):
+        for name in candidates:
+            path = directory / name
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+    return None
+
+
 class OpenCodeProvider(Provider):
     _caps: Capabilities | None = None
     _run_flags: set[str] = set()
@@ -106,7 +201,7 @@ class OpenCodeProvider(Provider):
     _primary: list[str] = []
 
     async def discover(self) -> Capabilities:
-        exe = shutil.which(self.cfg.executable)
+        exe = _resolve_executable(self.cfg.executable)
         self._run_flags, self._agents, self._primary = set(), {}, []
         if not exe:
             self._caps = Capabilities(notes=[f"{self.cfg.executable!r} not found on PATH"])
@@ -129,6 +224,7 @@ class OpenCodeProvider(Provider):
         json_format = "--format" in flags and re.search(r"--format[\s\S]{0,300}?\bjson\b", run_help) is not None
 
         models: list[str] = []
+        model_details: dict[str, dict] = {}
         if re.search(r"^\s*(?:opencode\s+)?models\b", top, re.M):
             mrc, mout, _ = await run_capture([exe, "models"], timeout=20)
             if mrc == 0:
@@ -136,6 +232,12 @@ class OpenCodeProvider(Provider):
                     token = line.strip()
                     if token and _MODEL_LINE.fullmatch(token) and token not in models:
                         models.append(token)
+            vrc, vout, verr = await run_capture([exe, "models", "--verbose"], timeout=30)
+            if vrc == 0:
+                catalogued, parsed = parse_model_catalog(vout + "\n" + verr)
+                if catalogued:
+                    models = catalogued
+                    model_details = parsed
 
         agents: dict[str, str] = {}
         if re.search(r"^\s*(?:opencode\s+)?agent\b", top, re.M):
@@ -189,7 +291,8 @@ class OpenCodeProvider(Provider):
             streaming="yes" if json_format else "unknown",
             session_resume="yes" if "--session" in flags else "unknown",
             attachments="yes" if "--file" in flags else "unknown",
-            sandbox="no", quota_reporting="no", models=models, agents=self._primary, notes=notes,
+            sandbox="no", quota_reporting="no", models=models, model_details=model_details,
+            agents=self._primary, notes=notes,
         )
         return self._caps
 
@@ -216,7 +319,7 @@ class OpenCodeProvider(Provider):
         if caps.execution != "automated":
             yield ProviderEvent(kind=EventKind.FAILED, text="OpenCode automated execution is unavailable", data={"unsupported": True})
             return
-        exe = shutil.which(self.cfg.executable)
+        exe = _resolve_executable(self.cfg.executable)
         if not exe:
             yield ProviderEvent(kind=EventKind.FAILED, text="OpenCode executable unavailable", data={"unsupported": True})
             return

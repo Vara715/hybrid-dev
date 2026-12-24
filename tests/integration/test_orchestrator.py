@@ -119,7 +119,7 @@ async def test_escalation_to_other_provider(store, project):
     cfg2, orch2 = make(store, {"providers": {"mock2": {"executable": "m", "roles": ["lead", "worker"]}},
                                "routing": {"preferred_worker": "mock"}, "execution": {"max_attempts": 1}})
     await orch2.start()
-    rid = submit_plan(store, cfg2, project, "x", plan(("esc", "[mock:fail]")))
+    submit_plan(store, cfg2, project, "x", plan(("esc", "[mock:fail]")))
     await orch2.run_until_idle()
     row = store.one("SELECT * FROM tasks WHERE key='esc'")
     assert row["escalated"] == 1 and row["state"] == "FAILED"
@@ -210,7 +210,7 @@ async def test_high_risk_requires_approval(store, project):
 async def test_crash_recovery_marks_interrupted_and_never_auto_replays(store, project):
     cfg, orch = make(store)
     await orch.start()
-    rid = submit_plan(store, cfg, project, "x", plan(("a", "[mock:write:resumed=yes]", {"verify": [PYEXISTS("resumed")]})))
+    submit_plan(store, cfg, project, "x", plan(("a", "[mock:write:resumed=yes]", {"verify": [PYEXISTS("resumed")]})))
     tid = store.one("SELECT id FROM tasks")["id"]
     store.transition(tid, __import__("hybriddev.core.models", fromlist=["TaskState"]).TaskState.ASSIGNED, "simulated")
     store.transition(tid, __import__("hybriddev.core.models", fromlist=["TaskState"]).TaskState.RUNNING, "simulated")
@@ -256,7 +256,7 @@ async def test_unsupported_provider_capability_fails_honestly(store, project):
     from hybriddev.config.settings import load_config
     from hybriddev.orchestration.orchestrator import Orchestrator
     from hybriddev.providers.registry import Registry
-    cfg = load_config(overrides={"providers": {"codex": {"executable": "no-such-codex-binary"}, "antigravity": {"enabled": False}}})
+    cfg = load_config(overrides={"providers": {"codex": {"executable": "no-such-codex-binary"}, "antigravity": {"enabled": False}, "opencode": {"enabled": False}}})
     orch = Orchestrator(store, cfg, Registry(cfg))
     await orch.start()
     assert orch.caps["codex"].installed is False
@@ -271,7 +271,7 @@ async def test_antigravity_manual_handoff_flow(store, project):
     from hybriddev.config.settings import load_config
     from hybriddev.orchestration.orchestrator import Orchestrator
     from hybriddev.providers.registry import Registry
-    cfg = load_config(overrides={"providers": {"codex": {"enabled": False}, "antigravity": {"executable": "agy-missing"}}})
+    cfg = load_config(overrides={"providers": {"codex": {"enabled": False}, "antigravity": {"executable": "agy-missing"}, "opencode": {"enabled": False}}})
     orch = Orchestrator(store, cfg, Registry(cfg))
     await orch.start()
     submit_plan(store, cfg, project, "x", plan(("a", "write hello.txt", {"write_scope": ["hello.txt"], "verify": [PYEXISTS("hello.txt")]})))
@@ -344,6 +344,7 @@ async def test_local_budget_shared_across_roles_and_projects(store, project, tmp
 
 async def test_extend_completed_run_preserves_attempts_and_checks_existing_edges(store, project):
     import pytest
+
     from hybriddev.core.plan import PlanError
     from hybriddev.core.service import append_tasks
 

@@ -81,6 +81,8 @@ class PlanTask(BaseModel):
     acceptance: list[str] = []
     verify: list[list[str]] = []  # each command is an argv array; never a shell string
     preferred_provider: str | None = None
+    requires: list[Literal["vision", "reasoning", "tools", "long_context"]] = []
+    estimated_context_tokens: int | None = Field(None, ge=1)
     review: Literal["auto", "required"] = "auto"  # "required" forces an agent review regardless of risk
     requires_approval: bool = False          # explicit approval gate before the task may be marked successful
     max_attempts: int | None = Field(None, ge=1, le=10)  # per-task retry policy override

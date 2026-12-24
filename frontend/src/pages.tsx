@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import { api, ApiError, Approval, Ev, TaskRow } from "./api";
 import { Badge, Btn, Card, Dag, State, Table } from "./components";
 import { useApi } from "./hooks";
@@ -22,7 +22,7 @@ function Notifications({ say }: { say: Say }) {
 }
 
 export function Overview({ events, say }: { events: Ev[]; say: Say }) {
-  const o = useApi<{ task_states: Record<string, number>; pending_approvals: number; projects: number; runs: number; scheduler_alive: boolean }>("/overview", 3000);
+  const o = useApi<{ task_states: Record<string, number>; pending_approvals: number; projects: number; runs: number; scheduler_alive: boolean; active_brain?: { provider: string | null; model: string | null; tier: string | null; preferred: boolean; fallback: boolean; preferred_provider: string; reason: string } }>("/overview", 3000);
   return (
     <State loading={o.loading} error={o.error}>
       {o.data && (
@@ -37,6 +37,15 @@ export function Overview({ events, say }: { events: Ev[]; say: Say }) {
               <Card key={String(k)}><div className="text-3xl font-semibold">{v}</div><div className="text-xs uppercase text-slate-500">{k}</div></Card>
             ))}
           </div>
+          <Card title="Active brain">
+            {o.data.active_brain ? (
+              <p className="text-sm">{o.data.active_brain.provider ? <>
+                <b>{o.data.active_brain.provider}</b>{o.data.active_brain.model ? <> / <code>{o.data.active_brain.model}</code></> : null}
+                {o.data.active_brain.fallback ? " (fallback)" : " (preferred)"}
+                <span className="ml-2 text-xs text-slate-500">{o.data.active_brain.reason}</span>
+              </> : <span className="text-slate-500">none — {o.data.active_brain.reason}</span>}</p>
+            ) : <p className="text-sm text-slate-500">unavailable</p>}
+          </Card>
           <Card title="Tasks by state">
             <State loading={false} error={null} empty={!Object.keys(o.data.task_states).length} emptyText="No tasks yet. Create a run with `hybrid run ...`.">
               <div className="flex flex-wrap gap-2">{Object.entries(o.data.task_states).map(([s, n]) => <span key={s} className="flex items-center gap-2"><Badge s={s} />{n}</span>)}</div>
@@ -56,10 +65,10 @@ export function Overview({ events, say }: { events: Ev[]; say: Say }) {
 
 interface RunRow { id: string; prompt: string; mode: string; profile: string; project_id: string }
 interface Detail {
-  task: { id: string; key: string; state: string; branch: string | null; assigned_provider: string | null; attempts: number; failure_context: string | null; spec: { title: string; description: string; risk: string; complexity: string; write_scope: string[]; acceptance: string[] } };
+  task: { id: string; key: string; state: string; branch: string | null; assigned_provider: string | null; assigned_model: string | null; attempts: number; failure_context: string | null; spec: { title: string; description: string; risk: string; complexity: string; write_scope: string[]; acceptance: string[] } };
   deps: string[]; transitions: { from_state: string; to_state: string; reason: string; ts: number }[];
   verification: { id: number; command: string[]; status: string; exit_code: number; output: string }[];
-  routing: { provider: string | null; explanation: string[] }[];
+  routing: { provider: string | null; model?: string | null; explanation: string[] }[];
   reviews: { attempt: number; provider: string | null; verdict: string; findings: string[]; note: string }[];
 }
 
@@ -119,7 +128,7 @@ function TaskPanel({ id, say, providers, onChange }: { id: string; say: Say; pro
       <State loading={d.loading} error={d.error}>
         {d.data && (<div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2"><h3 className="text-lg font-semibold">{d.data.task.spec.title}</h3><Badge s={d.data.task.state} />
-            <span className="text-xs text-slate-500">risk {d.data.task.spec.risk} · complexity {d.data.task.spec.complexity} · scope {d.data.task.spec.write_scope.join(", ")}</span></div>
+            <span className="text-xs text-slate-500">risk {d.data.task.spec.risk} · complexity {d.data.task.spec.complexity} · scope {d.data.task.spec.write_scope.join(", ")}{d.data.task.assigned_model ? ` · model ${d.data.task.assigned_model}` : ""}</span></div>
           <p className="whitespace-pre-wrap text-sm text-slate-600 dark:text-slate-300">{d.data.task.spec.description}</p>
           <div className="flex flex-wrap gap-2">
             <Btn onClick={() => act("/pause")}>Pause</Btn><Btn onClick={() => act("/unpause")}>Resume</Btn>
@@ -180,6 +189,77 @@ export function Providers({ data, loading, error }: { data: Record<string, Cap> 
           v.authenticated === null ? "unknown" : String(v.authenticated), <span className="text-slate-500">{v.notes.join("; ")}</span>])} />
       </State>
     </Card>
+  );
+}
+
+interface ModelRecord {
+  provider: string; model: string; catalogued: boolean; available: boolean; auth_required: boolean | null;
+  pricing_status: string; free: boolean; qualified: boolean; experimental: boolean; enabled: boolean;
+  tool_calling: string; reasoning: string; input_types: string[]; context_limit: number | null;
+  reliability: number | null; avg_duration: number | null; rate_limited_until: number | null;
+  last_success: number | null; last_failure: number | null; privacy: string; notes: string[];
+}
+interface ProviderModels {
+  enabled: boolean; tier: string; installed: boolean; execution: string; authenticated: boolean | null;
+  status: string; discovered: string[]; configured: string | null; preferred_models: string[];
+  disabled_models: string[]; max_concurrency: number; models: ModelRecord[];
+}
+export function Models({ say }: { say?: Say }) {
+  const m = useApi<Record<string, ProviderModels>>("/models", 5000);
+  const b = useApi<{ active_brain: { provider: string | null; model: string | null; tier: string | null; preferred: boolean; fallback: boolean; preferred_provider: string; reason: string }; routing: { preferred_lead: string; preferred_senior: string; preferred_worker: string } }>("/brain", 5000);
+  const toggle = async (provider: string, model: string, enabled: boolean) => {
+    try { await api(`/models/${encodeURIComponent(provider)}`, { method: "PATCH", body: { model, enabled } }); say?.(`${enabled ? "enabled" : "disabled"} ${model}`); m.reload(); }
+    catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
+  const discover = async () => {
+    try { const r = await api<{ changed: number }>("/models/discover", { method: "POST" }); say?.(`discovered ${r.changed} model record(s)`); m.reload(); b.reload(); }
+    catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
+  const qualify = async (provider: string, model: string) => {
+    try { await api("/models/qualify", { method: "POST", body: { provider, model, suite: "standard" } }); say?.(`qualification started for ${model}`); m.reload(); }
+    catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
+  const reset = async (provider: string, model: string, stats = false) => {
+    try { await api("/models/reset", { method: "POST", body: { provider, model, stats } }); say?.(`reset ${model}${stats ? " statistics" : " cooldown"}`); m.reload(); }
+    catch (e) { say?.(e instanceof Error ? e.message : String(e)); }
+  };
+  const now = Date.now() / 1000;
+  const rows: ReactNode[][] = [];
+  for (const [provider, p] of Object.entries(m.data ?? {})) {
+    for (const r of p.models) {
+      const cooldown = r.rate_limited_until && r.rate_limited_until > now ? `${Math.ceil(r.rate_limited_until - now)}s` : "—";
+      rows.push([
+        provider, <span className="font-mono text-xs">{r.model}</span>, r.pricing_status,
+        r.free ? "yes" : "no", r.qualified ? "yes" : "no", r.experimental ? "yes" : "no",
+        r.available ? "yes" : "no", r.enabled ? "yes" : "no",
+        r.reliability === null ? "—" : r.reliability.toFixed(2),
+        `${r.tool_calling} / ${r.reasoning}`, r.context_limit ? r.context_limit.toLocaleString() : "unknown", cooldown,
+        <span className="flex flex-wrap gap-1">
+          <Btn onClick={() => void toggle(provider, r.model, !r.enabled)}>{r.enabled ? "Disable" : "Enable"}</Btn>
+          <Btn onClick={() => void qualify(provider, r.model)} disabled={!r.free && !r.qualified} label={`Qualify ${r.model}`}>Qualify</Btn>
+          <Btn onClick={() => void reset(provider, r.model)}>Reset cooldown</Btn>
+        </span>,
+      ]);
+    }
+  }
+  return (
+    <div className="space-y-4">
+      <Card title="Active brain" right={<Btn onClick={() => void discover()}>Discover models</Btn>}>
+        {b.data ? <p className="text-sm">{b.data.active_brain.provider ? <>
+          <b>{b.data.active_brain.provider}</b>{b.data.active_brain.model ? <> / <code>{b.data.active_brain.model}</code></> : null}
+          {b.data.active_brain.fallback ? " (fallback)" : " (preferred)"}
+          <span className="ml-2 text-xs text-slate-500">{b.data.active_brain.reason}</span>
+        </> : <span className="text-slate-500">none — {b.data.active_brain.reason}</span>}
+          <span className="ml-3 text-xs text-slate-500">preferred {b.data.routing.preferred_lead} · senior {b.data.routing.preferred_senior} · worker {b.data.routing.preferred_worker}</span>
+        </p> : <p className="text-sm text-slate-500">Loading…</p>}
+      </Card>
+      <Card title="Model catalogue">
+        <State loading={m.loading} error={m.error} empty={!rows.length} emptyText="No models discovered yet. Use Discover models or `hybrid models discover`.">
+          <Table head={["Provider", "Model", "Pricing", "Free", "Qualified", "Experimental", "Available", "Enabled", "Reliability", "Tools / reasoning", "Context", "Cooldown", ""]} rows={rows} />
+        </State>
+        <p className="mt-2 text-xs text-slate-500">Pricing and availability come from catalogue metadata; reliability is local verified performance. Qualification runs real isolated tasks and is started only on explicit request.</p>
+      </Card>
+    </div>
   );
 }
 

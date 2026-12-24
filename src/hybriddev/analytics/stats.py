@@ -38,6 +38,9 @@ def avg_duration(store: Store, provider: str, category: str) -> float | None:
 def reset(store: Store) -> None:
     with store.tx() as c:
         c.execute("DELETE FROM provider_stats")
+        c.execute("DELETE FROM model_stats")
+        c.execute("UPDATE model_registry SET reliability=NULL, task_performance='{}', avg_duration=NULL, "
+                  "last_success=NULL, last_failure=NULL")
 
 
 def report(store: Store, project_id: str | None = None, *, now: float | None = None) -> dict:
@@ -87,6 +90,7 @@ def report(store: Store, project_id: str | None = None, *, now: float | None = N
     return {
         "project_id": project_id,
         "provider_stats": [dict(r) for r in store.q("SELECT * FROM provider_stats ORDER BY provider, category")],
+        "model_stats": [dict(r) for r in store.q("SELECT * FROM model_stats ORDER BY provider, model, category")],
         "attempts": attempts,
         "verification": verification,
         "per_project": per_project,
@@ -119,6 +123,20 @@ def to_csv(data: dict) -> str:
         writer.writerow([
             "provider",
             s["provider"],
+            s["category"],
+            s["n"],
+            "",
+            "",
+            "",
+            "",
+            "" if rate == "" else round(rate, 4),
+            "" if s["avg_duration"] is None else round(s["avg_duration"], 3),
+        ])
+    for s in data.get("model_stats", []):
+        rate = (s["success"] / s["total"]) if s.get("total") else ""
+        writer.writerow([
+            "model",
+            f"{s['provider']}/{s['model']}" if s.get("model") else s["provider"],
             s["category"],
             s["n"],
             "",

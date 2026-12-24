@@ -202,6 +202,7 @@ def test_image_consent_and_ocr_use_same_snapshot(tmp_path, monkeypatch):
 
 def test_api_rechecks_reviewed_attachment_digests(store, project):
     from fastapi.testclient import TestClient
+
     from hybriddev.api.app import create_app, load_token
 
     cfg, orch = make(store)

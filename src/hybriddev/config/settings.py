@@ -15,10 +15,18 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+Tier = Literal["brain", "senior", "free", "lightweight", "general"]
+
+
 class ProviderCfg(Strict):
     enabled: bool = True
     executable: str
+    tier: Tier = "general"
+    requires_free_model: bool = False
     preferred_model: str | None = None
+    preferred_models: list[str] = Field(default_factory=list)
+    disabled_models: list[str] = Field(default_factory=list)
+    allow_experimental: bool = False
     reasoning_effort: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,32}$")
     max_calls_24h: int | None = Field(None, ge=0)
     max_concurrency: int = Field(1, ge=1, le=16)
@@ -36,12 +44,24 @@ class ProviderCfg(Strict):
                 raise ValueError(f"invalid native agent name {agent!r}")
         return value
 
+    @staticmethod
+    def _validate_model_id(model: str) -> str:
+        if not model or len(model) > 200 or any(c.isspace() or ord(c) < 32 for c in model) or model.startswith("-"):
+            raise ValueError(f"invalid model identifier {model!r}")
+        return model
+
     @field_validator("role_models")
     @classmethod
     def validate_role_models(cls, value: dict[str, str]) -> dict[str, str]:
         for model in value.values():
-            if not model or len(model) > 200 or any(c.isspace() or ord(c) < 32 for c in model) or model.startswith("-"):
-                raise ValueError(f"invalid model identifier {model!r}")
+            ProviderCfg._validate_model_id(model)
+        return value
+
+    @field_validator("preferred_models", "disabled_models")
+    @classmethod
+    def validate_model_lists(cls, value: list[str]) -> list[str]:
+        for model in value:
+            ProviderCfg._validate_model_id(model)
         return value
 
     def model_for(self, role: Literal["lead", "worker", "reviewer"] | None = None) -> str | None:
@@ -62,20 +82,31 @@ class Optimization(Strict):
 
 class Routing(Strict):
     preferred_lead: str = "codex"
-    preferred_worker: str = "antigravity"
-    category_providers: dict[str, str] = Field(default_factory=lambda: {"testing": "antigravity"})
+    preferred_senior: str = "antigravity"
+    preferred_worker: str = "opencode"
+    category_providers: dict[str, str] = Field(default_factory=lambda: {"testing": "opencode"})
     automatic_fallback: bool = True
     allow_critical_downgrade: bool = False
+    allow_opencode_orchestration: bool = True
+    allow_free_for_complex: bool = False
 
 
 class Execution(Strict):
     max_active_projects: int = Field(3, ge=1, le=32)
     max_parallel_tasks: int = Field(3, ge=1, le=32)
+    adaptive_concurrency: bool = True
     max_attempts: int = Field(2, ge=1, le=10)
     auto_resume: bool = False
     lease_seconds: int = Field(60, ge=5)
     task_timeout_seconds: int = Field(1800, ge=1)
     verify_timeout_seconds: int = Field(300, ge=1)
+
+
+class Qualification(Strict):
+    suite_version: str = "v1"
+    min_pass_rate: float = Field(0.75, ge=0, le=1)
+    required_tasks: list[str] = Field(default_factory=lambda: ["feature_multifile", "test_generation"])
+    task_timeout_seconds: int = Field(300, ge=1)
 
 
 class Budget(Strict):
@@ -133,10 +164,20 @@ class Server(Strict):
 
 def _default_providers() -> dict[str, ProviderCfg]:
     return {
-        "codex": ProviderCfg(executable="codex", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=1.0),
-        "antigravity": ProviderCfg(executable="agy", roles=["worker"], max_concurrency=2, quota_cost=0.5),
-        "opencode": ProviderCfg(enabled=False, executable="opencode", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=0.75),
-        "mock": ProviderCfg(enabled=False, executable="mock", roles=["lead", "worker", "reviewer"], max_concurrency=4, quota_cost=0.0),
+        "codex": ProviderCfg(executable="codex", tier="brain", roles=["lead", "worker", "reviewer"], max_concurrency=1, quota_cost=1.0),
+        "antigravity": ProviderCfg(executable="agy", tier="senior", roles=["lead", "worker", "reviewer"], max_concurrency=2, quota_cost=0.5),
+        "opencode": ProviderCfg(
+            enabled=True, executable="opencode", tier="free", requires_free_model=True,
+            roles=["lead", "worker", "reviewer"], max_concurrency=2, quota_cost=0.1,
+            preferred_models=[
+                "opencode/deepseek-v4.1-flash-free",
+                "opencode/mimo-v2.6-flash-free",
+                "opencode/nemotron-3.5-super-vl-free",
+                "opencode/big-pickle",
+            ],
+        ),
+        "mock": ProviderCfg(enabled=False, executable="mock", tier="general", allow_experimental=True,
+                            roles=["lead", "worker", "reviewer"], max_concurrency=4, quota_cost=0.0),
     }
 
 
@@ -147,6 +188,7 @@ class Config(Strict):
     routing: Routing = Routing()
     execution: Execution = Execution()
     budget: Budget = Budget()
+    qualification: Qualification = Qualification()
     security: Security = Security()
     review: Review = Review()
     ingest: Ingest = Ingest()

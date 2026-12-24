@@ -49,6 +49,29 @@ MIGRATIONS: list[tuple[int, str]] = [
              FOREIGN KEY(project_id,path) REFERENCES indexed_files(project_id,path) ON DELETE CASCADE);
            UPDATE indexed_files SET sha='' WHERE path LIKE '%.py';"""),
     (10, """CREATE TABLE trusted_plugins(name TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);"""),
+    (11, """CREATE TABLE IF NOT EXISTS model_registry(
+             provider TEXT NOT NULL, model TEXT NOT NULL, catalogued INTEGER NOT NULL DEFAULT 1,
+             available INTEGER NOT NULL DEFAULT 0, auth_required INTEGER,
+             pricing_status TEXT NOT NULL DEFAULT 'unknown', free INTEGER NOT NULL DEFAULT 0,
+             tool_calling TEXT NOT NULL DEFAULT 'unknown', reasoning TEXT NOT NULL DEFAULT 'unknown',
+             input_types TEXT NOT NULL DEFAULT '["text"]', context_limit INTEGER,
+             qualified INTEGER NOT NULL DEFAULT 0, experimental INTEGER NOT NULL DEFAULT 1,
+             enabled INTEGER NOT NULL DEFAULT 1, reliability REAL,
+             task_performance TEXT NOT NULL DEFAULT '{}', avg_duration REAL,
+             rate_limited_until REAL, last_success REAL, last_failure REAL,
+             privacy TEXT NOT NULL DEFAULT 'unknown', notes TEXT NOT NULL DEFAULT '[]',
+             source TEXT NOT NULL DEFAULT 'discovered', updated_at REAL NOT NULL,
+             PRIMARY KEY(provider, model));
+           CREATE TABLE IF NOT EXISTS model_qualifications(
+             id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, model TEXT NOT NULL,
+             suite TEXT NOT NULL, suite_version TEXT NOT NULL, passed INTEGER NOT NULL,
+             score REAL NOT NULL, results TEXT NOT NULL, started REAL NOT NULL, finished REAL NOT NULL);
+           CREATE INDEX IF NOT EXISTS idx_model_qualifications_model ON model_qualifications(provider, model, id);
+           CREATE TABLE IF NOT EXISTS model_stats(
+             provider TEXT NOT NULL, model TEXT NOT NULL, category TEXT NOT NULL,
+             success REAL NOT NULL DEFAULT 0, total REAL NOT NULL DEFAULT 0, avg_duration REAL,
+             n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(provider, model, category));
+           ALTER TABLE routing_decisions ADD COLUMN model TEXT;"""),
 ]
 LATEST = MIGRATIONS[-1][0]
 

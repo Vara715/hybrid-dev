@@ -49,7 +49,8 @@ def make_fake(tmp_path: Path, with_exec: bool = True) -> str:
 
 
 def cfg_for(exe: str):
-    return load_config(overrides={"providers": {"codex": {"executable": exe}, "antigravity": {"enabled": False}},
+    return load_config(overrides={"providers": {"codex": {"executable": exe}, "antigravity": {"enabled": False},
+                                                "opencode": {"enabled": False}, "mock": {"enabled": False}},
                                   "execution": {"max_attempts": 1}, "routing": {"automatic_fallback": False}})
 
 

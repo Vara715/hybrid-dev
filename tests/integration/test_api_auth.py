@@ -64,7 +64,9 @@ def test_websocket_restricts_browser_origins(store):
 
 def test_remote_verifiers_must_match_host_profile(store, project):
     import sys
+
     from fastapi.testclient import TestClient
+
     from hybriddev.api.app import create_app, load_token
     from tests.conftest import make
 

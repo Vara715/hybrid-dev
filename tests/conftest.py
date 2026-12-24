@@ -38,7 +38,8 @@ def store(tmp_path) -> Store:
 
 
 def make(store, cfg_over=None):
-    base = {"providers": {"codex": {"enabled": False}, "antigravity": {"enabled": False}, "mock": {"enabled": True}}}
+    base = {"providers": {"codex": {"enabled": False}, "antigravity": {"enabled": False},
+                          "opencode": {"enabled": False}, "mock": {"enabled": True}}}
     if cfg_over:
         from hybriddev.config.settings import _merge
         base = _merge(base, cfg_over)

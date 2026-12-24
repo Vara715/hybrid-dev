@@ -1,5 +1,18 @@
 # Verification
 
+## December 23 model registry, qualification, model-aware routing, and model interfaces
+
+Environment: Arch Linux x86_64, `.venv/bin/python` (Python 3.13), Node `v26.14.0`. No live provider inference or qualification was run; all model-registry tests use synthetic capabilities and deterministic mock/fake providers.
+
+| Command | Result |
+| --- | --- |
+| `.venv/bin/ruff check src tests` | Passed |
+| `.venv/bin/python -m pytest -q tests/integration/test_model_registry.py tests/integration/test_model_orchestration.py tests/integration/test_model_qualification.py tests/integration/test_model_interfaces.py -q` | 19 passed |
+| `.venv/bin/python -m pytest -q -rs` | **231 passed, 5 skipped, 1 warning** in 43.54s |
+| `npm --prefix frontend run build` | Passed (`tsc --noEmit && vite build`, output written to `src/hybriddev/web/`) |
+
+New coverage: discovery merge and stale-note cleanup, zero-paid/unknown-pricing eligibility, qualification gates and persistence, capability/context/model exclusions, rate-limit cooldowns and model fallback, observed reliability and reset, structured handoff on retry, model assignment in tasks/attempts/routing, independent reviewer model selection, adaptive concurrency limits, active-brain fallback chain, API model catalogue/toggle/reset/qualification/brain endpoints, CLI `models` group and `qualify` alias, and the isolated qualification runner (pass, required-task failure, and manual-handoff honesty). Skips remain Playwright and the opt-in live-provider smoke tests.
+
 ## December 23 OpenCode integration, role-aware model/agent selection, and session reuse
 
 Environment: Arch Linux x86_64, `.venv/bin/python` (Python 3.13), installed OpenCode CLI `1.19.6`. No live provider inference was run.

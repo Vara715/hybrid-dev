@@ -30,7 +30,7 @@ def call(base, token, path, body=None):
 def daemon(tmp_path, project):
     home = tmp_path / "home"
     home.mkdir()
-    (home / "config.yaml").write_text("providers:\n  codex: {enabled: false, executable: codex}\n  antigravity: {enabled: false, executable: agy}\n  mock: {enabled: true, executable: mock, roles: [lead, worker, reviewer]}\n", encoding="utf-8")
+    (home / "config.yaml").write_text("providers:\n  codex: {enabled: false, executable: codex}\n  antigravity: {enabled: false, executable: agy}\n  opencode: {enabled: false, executable: opencode}\n  mock: {enabled: true, executable: mock, roles: [lead, worker, reviewer]}\n", encoding="utf-8")
     with (home / "config.yaml").open("a", encoding="utf-8") as config:
         commands = [[sys.executable, "-V"], [sys.executable, "--version"]]
         config.write("verification:\n  profiles:\n    runtime: " + json.dumps(commands) + "\n")

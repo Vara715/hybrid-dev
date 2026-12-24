@@ -120,11 +120,30 @@ class RunIn(BaseModel):
     approved_sensitive_sha256: set[str] | None = None
 
 
+class ModelToggleIn(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    enabled: bool
+
+
+class ModelQualifyIn(BaseModel):
+    provider: str
+    model: str = Field(min_length=1, max_length=200)
+    suite: str = Field("standard", min_length=1, max_length=64)
+
+
+class ModelResetIn(BaseModel):
+    provider: str
+    model: str | None = None
+    stats: bool = False
+
+
 def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator | None = None, run_scheduler: bool = True) -> FastAPI:
     store = store or Store(data_dir() / "hybriddev.db")
     cfg = cfg or load_config()
     orch = orchestrator or Orchestrator(store, cfg, Registry(cfg))
     token = load_token()
+    qualification_jobs: dict[str, dict] = {}
+    qualification_tasks: dict[str, asyncio.Task] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -293,7 +312,7 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
 
     @app.get("/api/v1/tasks", dependencies=[Depends(auth)])
     def tasks(run_id: str | None = None, state: str | None = None, limit: int = Query(100, le=500), offset: int = 0):
-        sql, args = "SELECT id,key,run_id,state,assigned_provider,attempts,branch,result FROM tasks WHERE 1=1", []
+        sql, args = "SELECT id,key,run_id,state,assigned_provider,assigned_model,attempts,branch,result FROM tasks WHERE 1=1", []
         if run_id:
             sql += " AND run_id=?"
             args.append(run_id)
@@ -304,17 +323,153 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
 
     @app.get("/api/v1/tasks/{task_id}/routing", dependencies=[Depends(auth)])
     def routing(task_id: str):
-        return [{"provider": r["provider"], "score": r["score"], "explanation": json.loads(r["explanation"])}
+        return [{"provider": r["provider"], "model": r["model"], "score": r["score"], "explanation": json.loads(r["explanation"])}
                 for r in store.q("SELECT * FROM routing_decisions WHERE task_id=? ORDER BY id", (task_id,))]
 
     @app.get("/api/v1/providers", dependencies=[Depends(auth)])
     def providers():
         return {k: v.model_dump() for k, v in orch.caps.items()}
 
+    def model_catalog(provider: str | None = None, qualified: bool | None = None,
+                      experimental: bool | None = None, free: bool | None = None):
+        from hybriddev.model_registry.catalog import list_models, sync_discovery
+
+        if orch.caps:
+            sync_discovery(store, cfg, orch.caps)
+        records = list_models(store, provider, qualified=qualified, experimental=experimental, free=free)
+        names = [provider] if provider else list(cfg.providers)
+        out = {}
+        for name in names:
+            pcfg = cfg.providers.get(name)
+            if pcfg is None:
+                continue
+            caps = orch.caps.get(name)
+            provider_records = [r for r in records if r["provider"] == name]
+            out[name] = {
+                "enabled": pcfg.enabled,
+                "tier": pcfg.tier,
+                "installed": bool(caps.installed) if caps else False,
+                "execution": caps.execution if caps else "unavailable",
+                "authenticated": caps.authenticated if caps else None,
+                "status": caps.status if caps else "planned",
+                "discovered": caps.models if caps else [r["model"] for r in provider_records],
+                "configured": pcfg.preferred_model,
+                "preferred_models": pcfg.preferred_models,
+                "disabled_models": pcfg.disabled_models,
+                "max_concurrency": pcfg.max_concurrency,
+                "models": provider_records,
+                "brain": "Provider is configured as the preferred lead brain" if name == cfg.routing.preferred_lead else None,
+            }
+        return out
+
     @app.get("/api/v1/models", dependencies=[Depends(auth)])
-    def models():
-        return {name: {"discovered": caps.models, "configured": cfg.providers[name].preferred_model}
-                for name, caps in orch.caps.items()}
+    def models(provider: str | None = None, qualified: bool | None = None,
+               experimental: bool | None = None, free: bool | None = None):
+        return model_catalog(provider, qualified, experimental, free)
+
+    @app.post("/api/v1/models/discover", dependencies=[Depends(auth)])
+    async def models_discover():
+        from hybriddev.model_registry.catalog import sync_discovery
+
+        caps = await orch.registry.discover_all()
+        orch.caps = caps
+        changed = sync_discovery(store, cfg, caps)
+        store.audit("api-user", "model.discover", json.dumps({"changed": changed, "providers": sorted(caps)}))
+        store.emit("models.discovered", None, None, {"providers": sorted(caps)})
+        return {"changed": changed, "providers": model_catalog()}
+
+    @app.patch("/api/v1/models/{provider}", dependencies=[Depends(auth)])
+    def model_toggle(provider: str, body: ModelToggleIn):
+        from hybriddev.model_registry.catalog import set_model_enabled
+
+        if provider not in cfg.providers:
+            raise HTTPException(404, {"error": "unknown provider"})
+        try:
+            record = set_model_enabled(store, provider, body.model, body.enabled, actor="api-user")
+        except KeyError as exc:
+            raise HTTPException(404, {"error": str(exc)}) from exc
+        store.emit("model.updated", None, None, {"provider": provider, "model": body.model, "enabled": body.enabled})
+        return record
+
+    @app.post("/api/v1/models/reset", dependencies=[Depends(auth)])
+    def model_reset(body: ModelResetIn):
+        from hybriddev.model_registry.catalog import reset_model_state
+
+        if body.provider not in cfg.providers:
+            raise HTTPException(404, {"error": "unknown provider"})
+        try:
+            count = reset_model_state(store, body.provider, body.model, stats=body.stats, actor="api-user")
+        except KeyError as exc:
+            raise HTTPException(404, {"error": str(exc)}) from exc
+        store.emit("model.reset", None, None, {"provider": body.provider, "model": body.model, "stats": body.stats})
+        return {"updated": count, "provider": body.provider, "model": body.model, "stats": body.stats}
+
+    async def run_qualification_job(key: str, provider: str, model: str, suite: str) -> None:
+        from hybriddev.model_registry.qualification import run_qualification
+
+        started = qualification_jobs[key]["started"]
+        try:
+            result = await run_qualification(store, cfg, provider, model, suite=suite)
+            status = "passed" if result["passed"] else "failed"
+            qualification_jobs[key] = {
+                "provider": provider, "model": model, "suite": suite, "status": status,
+                "started": started, "finished": time.time(), "passed": result["passed"],
+                "score": result["score"], "result": result,
+            }
+            store.emit("model.qualification", None, None,
+                       {"provider": provider, "model": model, "passed": result["passed"], "score": result["score"]})
+        except Exception as exc:
+            qualification_jobs[key] = {
+                "provider": provider, "model": model, "suite": suite, "status": "error",
+                "started": started, "finished": time.time(), "passed": False, "error": repr(exc)[:500],
+            }
+            store.emit("model.qualification", None, None, {"provider": provider, "model": model, "passed": False, "error": repr(exc)[:200]})
+
+    @app.post("/api/v1/models/qualify", dependencies=[Depends(auth)], status_code=202)
+    async def model_qualify(body: ModelQualifyIn, wait: bool = Query(False)):
+        from hybriddev.model_registry.catalog import get_model, sync_discovery
+
+        if body.provider not in cfg.providers:
+            raise HTTPException(404, {"error": "unknown provider"})
+        if orch.caps:
+            sync_discovery(store, cfg, orch.caps)
+        record = get_model(store, body.provider, body.model)
+        if record is None:
+            raise HTTPException(404, {"error": "unknown model; run model discovery first"})
+        pcfg = cfg.providers[body.provider]
+        strict_model = pcfg.requires_free_model or pcfg.tier == "free"
+        if strict_model and not cfg.budget.additional_paid_usage:
+            if not (record["free"] and record["pricing_status"] == "verified_free"):
+                raise HTTPException(409, {"error": "zero-paid policy: qualification requires a verified free model"})
+        key = f"{body.provider}/{body.model}"
+        task = qualification_tasks.get(key)
+        if task is None or task.done():
+            qualification_jobs[key] = {
+                "provider": body.provider, "model": body.model, "suite": body.suite,
+                "status": "running", "started": time.time(),
+            }
+            task = asyncio.create_task(run_qualification_job(key, body.provider, body.model, body.suite))
+            qualification_tasks[key] = task
+        if wait:
+            try:
+                await asyncio.shield(task)
+            except Exception as exc:
+                qualification_jobs[key] = {**qualification_jobs[key], "status": "error", "error": repr(exc)[:500]}
+        return qualification_jobs[key]
+
+    @app.get("/api/v1/models/qualifications", dependencies=[Depends(auth)])
+    def model_qualifications(provider: str, model: str):
+        from hybriddev.model_registry.catalog import latest_qualification
+
+        key = f"{provider}/{model}"
+        return {"job": qualification_jobs.get(key), "latest": latest_qualification(store, provider, model)}
+
+    @app.get("/api/v1/brain", dependencies=[Depends(auth)])
+    def brain():
+        from hybriddev.orchestration.router import active_brain
+
+        return {"active_brain": active_brain(store, cfg, orch.caps, orch.quota),
+                "routing": cfg.routing.model_dump()}
 
     @app.get("/api/v1/quota", dependencies=[Depends(auth)])
     def quota():
@@ -397,11 +552,14 @@ def create_app(store: Store | None = None, cfg=None, orchestrator: Orchestrator 
 
     @app.get("/api/v1/overview", dependencies=[Depends(auth)])
     def overview():
+        from hybriddev.orchestration.router import active_brain
+
         states = {r["state"]: r["n"] for r in store.q("SELECT state, COUNT(*) n FROM tasks GROUP BY state")}
         pending = store.one("SELECT COUNT(*) n FROM approvals WHERE status='PENDING'")["n"]
         hb = store.meta_get("daemon_heartbeat")
         return {"task_states": states, "pending_approvals": pending, "unread_notifications": store.one("SELECT COUNT(*) n FROM notifications WHERE read=0")["n"], "projects": store.one("SELECT COUNT(*) n FROM projects")["n"],
                 "runs": store.one("SELECT COUNT(*) n FROM runs")["n"], "scheduler_alive": bool(hb and time.time() - float(hb) < 15),
+                "active_brain": active_brain(store, cfg, orch.caps, orch.quota),
                 "version": __version__}
 
     @app.get("/api/v1/tasks/{task_id}", dependencies=[Depends(auth)])

@@ -26,6 +26,7 @@ class Capabilities(BaseModel):
     sandbox: Support = "unknown"
     quota_reporting: Support = "no"
     models: list[str] = []
+    model_details: dict[str, dict[str, Any]] = Field(default_factory=dict)
     agents: list[str] = []
     status: Literal["implemented", "experimental", "unsupported", "planned"] = "experimental"
     notes: list[str] = []

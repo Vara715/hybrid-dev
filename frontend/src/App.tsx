@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { clearToken, getToken, setToken } from "./api";
-import { Overview, Runs, Approvals, Providers, Quota, Analytics, Memory, Live, Settings, Workflows, Plugins } from "./pages";
+import { Overview, Runs, Approvals, Providers, Models, Quota, Analytics, Memory, Live, Settings, Workflows, Plugins } from "./pages";
 import { useApi, useEvents, useToast } from "./hooks";
 
-const NAV = [["overview", "Overview"], ["runs", "Runs & tasks"], ["workflows", "Workflows"], ["approvals", "Approvals"], ["providers", "Providers"], ["quota", "Quota"],
+const NAV = [["overview", "Overview"], ["runs", "Runs & tasks"], ["workflows", "Workflows"], ["approvals", "Approvals"], ["providers", "Providers"], ["models", "Models"], ["quota", "Quota"],
   ["analytics", "Analytics"], ["memory", "Memory"], ["plugins", "Plugins"], ["live", "Live"], ["settings", "Settings"]] as const;
 
 const route = () => (location.hash.replace(/^#\//, "") || "overview");
@@ -57,6 +57,7 @@ function Shell({ page, dark, setDark, toast, logout }: { page: string; dark: boo
         {page === "plugins" && <Plugins />}
         {page === "approvals" && <Approvals say={toast.say} />}
         {page === "providers" && <Providers data={prov.data as never} loading={prov.loading} error={prov.error} />}
+        {page === "models" && <Models say={toast.say} />}
         {page === "quota" && <Quota />}
         {page === "analytics" && <Analytics say={toast.say} />}
         {page === "memory" && <Memory say={toast.say} />}

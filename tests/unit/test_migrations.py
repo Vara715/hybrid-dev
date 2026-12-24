@@ -35,6 +35,7 @@ def test_online_backup_is_restorable(tmp_path):
 def test_simultaneous_upgrade_preserves_one_preupgrade_backup(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
+
     from hybriddev.storage import migrations
 
     path = tmp_path / "shared.db"

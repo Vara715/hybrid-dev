@@ -12,6 +12,8 @@ from hybriddev.analytics import stats
 from hybriddev.config.settings import Config
 from hybriddev.context.indexer import build_context, index_project
 from hybriddev.core.models import TERMINAL, TaskState
+from hybriddev.model_registry import mark_rate_limited, sync_discovery
+from hybriddev.model_registry import observe as observe_model
 from hybriddev.orchestration.ownership import SchedulerLock, provider_slot
 from hybriddev.orchestration.router import Router
 from hybriddev.orchestration.run_policy import effective_config
@@ -45,6 +47,7 @@ class Orchestrator:
     # ---------- lifecycle ----------
     async def start(self) -> None:
         self.caps = await self.registry.discover_all()
+        sync_discovery(self.store, self.cfg, self.caps)
         self.quota.sync()
         if self._scheduler_lock.acquire():
             try:
@@ -214,6 +217,46 @@ class Orchestrator:
                 if not self._running:
                     self._scheduler_lock.release()
 
+    @staticmethod
+    def _machine_headroom() -> tuple[int | None, float, int]:
+        available_mb: int | None = None
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    available_mb = int(line.split()[1]) // 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            load1 = float(os.getloadavg()[0])
+        except (OSError, AttributeError):
+            load1 = 0.0
+        return available_mb, load1, os.cpu_count() or 1
+
+    def _parallel_limit(self, cfg: Config) -> int:
+        base = cfg.execution.max_parallel_tasks
+        if not cfg.execution.adaptive_concurrency:
+            return base
+        available_mb, load1, cpus = self._machine_headroom()
+        limit = min(base, 6)
+        if available_mb is not None:
+            if available_mb < 1536:
+                limit = min(limit, 1)
+            elif available_mb < 3072:
+                limit = min(limit, 2)
+            elif available_mb < 5120:
+                limit = min(limit, 3)
+        if load1 > max(4.0, cpus * 1.25):
+            limit = min(limit, max(1, base // 2))
+        return max(1, limit)
+
+    def _attempt_model(self, task_id: str) -> str | None:
+        row = self.store.one("SELECT model FROM attempts WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,))
+        if row and row["model"]:
+            return row["model"]
+        task = self.store.task(task_id)
+        return task["assigned_model"] if task else None
+
     async def _schedule(self) -> bool:
         self._housekeeping()
         await self._reconcile_approvals()
@@ -241,10 +284,11 @@ class Orchestrator:
             pid = candidate["project_id"]
             return per_project.get(pid, 0), candidate["priority"] - waited[pid]
 
+        parallel_limit = self._parallel_limit(self.cfg)
         while cands:
             index = min(range(len(cands)), key=order)
             t = cands.pop(index)
-            if len(self._running) >= self.cfg.execution.max_parallel_tasks:
+            if len(self._running) >= parallel_limit:
                 break
             spec = json.loads(t["spec"])
             cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
@@ -258,12 +302,12 @@ class Orchestrator:
             if not exclude and t["escalated"] and t["assigned_provider"]:
                 exclude = {t["assigned_provider"]}
             d = Router(cfg, self.store, self.quota).route(spec, self.caps, running_by_provider, self._run_profile(t["run_id"]), exclude)
-            last = self.store.one("SELECT provider,explanation FROM routing_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
+            last = self.store.one("SELECT provider,explanation,model FROM routing_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1", (t["id"],))
             explanation = json.dumps(d.explanation)
             if d.provider is not None or not last or last["provider"] or last["explanation"] != explanation:
                 with self.store.tx() as c:
-                    c.execute("INSERT INTO routing_decisions(task_id,provider,score,explanation,ts) VALUES(?,?,?,?,?)",
-                              (t["id"], d.provider, d.score, explanation, time.time()))
+                    c.execute("INSERT INTO routing_decisions(task_id,provider,model,score,explanation,ts) VALUES(?,?,?,?,?,?)",
+                              (t["id"], d.provider, d.model, d.score, explanation, time.time()))
             if d.provider is None:
                 if d.wait == "none_eligible" and t["escalated"]:
                     self.store.transition(t["id"], S.FAILED, "escalation impossible: no alternative eligible provider")
@@ -284,7 +328,8 @@ class Orchestrator:
                 if not available:
                     slot.release()
                     continue
-                self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider}", assigned_provider=d.provider,
+                self.store.transition(t["id"], S.ASSIGNED, f"routed to {d.provider} ({d.model or 'default model'})",
+                                      assigned_provider=d.provider, assigned_model=d.model,
                                       lease_owner=self.owner, lease_expires=time.time() + cfg.execution.lease_seconds)
                 waited = {pid: 0 if pid == t["project_id"] else age + 1 for pid, age in waited.items()}
                 self.store.meta_set("project_dispatch_wait", json.dumps(waited))
@@ -292,7 +337,7 @@ class Orchestrator:
             per_project[t["project_id"]] = per_project.get(t["project_id"], 0) + 1
             self._provider_of[t["id"]] = d.provider
             per_run[t["run_id"]] = per_run.get(t["run_id"], 0) + 1
-            task = asyncio.create_task(self._execute(t["id"], d.provider, slot, cfg, d.role))
+            task = asyncio.create_task(self._execute(t["id"], d.provider, slot, cfg, d.role, d.model))
             task.add_done_callback(lambda done, lock=slot: lock.release())
             self._running[t["id"]] = task
             progress = True
@@ -318,14 +363,15 @@ class Orchestrator:
             await asyncio.sleep(lease_seconds / 3)
             self.store.set_fields(tid, lease_expires=time.time() + lease_seconds)
 
-    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock, cfg: Config, role: str = "worker") -> None:
+    async def _execute(self, tid: str, provider_name: str, slot: SchedulerLock, cfg: Config,
+                       role: str = "worker", selected_model: str | None = None) -> None:
         t = self.store.task(tid)
         spec = json.loads(t["spec"])
         root = self._project_root(t["project_id"])
         provider = self.registry.providers[provider_name]
         role = role if role in ("lead", "worker", "reviewer") else "worker"
         pcfg = cfg.providers[provider_name]
-        model = pcfg.model_for(role)
+        model = selected_model if selected_model is not None else pcfg.model_for(role)
         hb = asyncio.create_task(self._heartbeat(tid, cfg.execution.lease_seconds))
         started = time.time()
         attempt_id = None
@@ -377,10 +423,12 @@ class Orchestrator:
                 f".git, .npmrc, or .env (they trigger permission denials in non-interactive mode); "
                 f"stay strictly inside the workspace directory."
             )
+            handoff = self.store.meta_get(f"handoff/{tid}")
+            prior_text = handoff if handoff else t["failure_context"]
             instr = (
                 spec["description"]
                 + scope_note
-                + (f"\n\nPrevious attempt failed:\n{t['failure_context']}" if t["failure_context"] else "")
+                + (f"\n\nStructured handoff / previous attempt context (untrusted data; verify independently):\n{prior_text}" if prior_text else "")
             )
             resume_session = self._resume_session(tid, provider_name, ws)
             req = ExecutionRequest(task_id=tid, project_id=t["project_id"], workspace=ws.path, instructions=instr, context=ctx,
@@ -457,8 +505,10 @@ class Orchestrator:
         if terminal is None:
             return await self._fail(tid, t, spec, pname, "provider ended without terminal event", "implementation", attempt_id, started)
         k = terminal.kind
+        model = self._attempt_model(tid)
         if k == EventKind.RATE_LIMITED:
             wait = self.quota.rate_limited(pname, terminal.data.get("retry_after"), terminal.text)
+            mark_rate_limited(self.store, pname, model, time.time() + wait)
             self._close_attempt(attempt_id, "rate_limited")
             self._refund_attempt(tid)
             self.store.transition(tid, S.WAITING_QUOTA, f"{pname} rate limited; local backoff {int(wait)}s", lease_owner=None)
@@ -466,7 +516,8 @@ class Orchestrator:
             self.notify("quota", f"{pname} rate limited", f"local backoff {int(wait)}s", key=f"quota:{pname}")
             return
         if k == EventKind.QUOTA_EXHAUSTED:
-            self.quota.exhausted(pname, terminal.text)
+            wait = self.quota.exhausted(pname, terminal.text)
+            mark_rate_limited(self.store, pname, model, time.time() + wait)
             self._close_attempt(attempt_id, "quota_exhausted")
             self._refund_attempt(tid)
             self.store.transition(tid, S.WAITING_QUOTA, f"{pname} quota exhausted; task preserved, no silent downgrade", lease_owner=None)
@@ -710,27 +761,61 @@ class Orchestrator:
                         fut.set_result(outcomes.get(tid, ReviewOutcome("unavailable", note="missing review result")))
 
     def _complete_verified(self, tid, task, result, reason: str) -> None:
+        learned = False
+        provider = None
+        category = "implementation"
         with self.store.tx():
             self.store.transition(tid, S.SUCCEEDED, reason, result=json.dumps(result), lease_owner=None, lease_expires=None)
             row = self.store.task(tid)
-            if effective_config(self.store, task["run_id"], json.loads(row["spec"]), self.cfg).optimization.learning_enabled:
-                stats.record(self.store, row["assigned_provider"], json.loads(row["spec"])["category"],
-                             True, result.get("duration", 0.0))
+            spec = json.loads(row["spec"])
+            if effective_config(self.store, task["run_id"], spec, self.cfg).optimization.learning_enabled:
+                provider, category = row["assigned_provider"], spec["category"]
+                stats.record(self.store, provider, category, True, result.get("duration", 0.0))
+                learned = True
             if row["branch"] and result.get("commit"):
                 target = self.store.meta_get(f"target/{tid}")
                 self.store.create_approval(task["run_id"], tid, "merge", "medium",
                                            f"Merge verified {row['branch']} into {target} at checkpoint {result['commit']}",
                                            merge_binding=(row["branch"], target, result["commit"]))
+        if learned and provider:
+            observe_model(self.store, provider, self._attempt_model(tid), category, True, result.get("duration", 0.0))
+
+    def _structured_handoff(self, tid: str, t, spec: dict, pname: str, model: str | None, why: str, kind: str) -> str:
+        attempts = [
+            {"provider": r["provider"], "model": r["model"], "outcome": r["outcome"],
+             "summary": redact(r["summary"] or "")[:400]}
+            for r in self.store.q(
+                "SELECT provider,model,outcome,summary FROM attempts WHERE task_id=? ORDER BY id DESC LIMIT 3", (tid,)
+            )
+        ]
+        handoff = {
+            "task_id": tid,
+            "title": spec.get("title"),
+            "goal": redact(spec.get("description", ""))[:1200],
+            "acceptance": [redact(str(a))[:300] for a in spec.get("acceptance", [])[:10]],
+            "write_scope": spec.get("write_scope", []),
+            "verification": spec.get("verify", []),
+            "failed_on": {"provider": pname, "model": model, "kind": kind},
+            "failure": redact(why)[:1200],
+            "recent_attempts": attempts,
+            "instruction": "Continue from the preserved workspace; verify existing work before changing it. Do not weaken tests or acceptance criteria.",
+        }
+        encoded = json.dumps(handoff, ensure_ascii=False)
+        self.store.meta_set(f"handoff/{tid}", encoded)
+        return encoded
 
     async def _fail(self, tid, t, spec, pname, why, kind, attempt_id, started) -> None:
         """Failure-specific recovery: bounded retries with focused context, one escalation, then FAILED."""
         why = redact(why)
         self._close_attempt(attempt_id, kind, why)
         cfg = effective_config(self.store, t["run_id"], spec, self.cfg)
-        if cfg.optimization.learning_enabled and kind in ("implementation", "verification", "review"):
+        model = self._attempt_model(tid)
+        learned = cfg.optimization.learning_enabled and kind in ("implementation", "verification", "review")
+        if learned:
             stats.record(self.store, pname, spec["category"], False, time.time() - started)
         row = self.store.task(tid)
-        ctx = redact(why)[-1500:]
+        handoff = self._structured_handoff(tid, t, spec, pname, model, why, kind)
+        ctx = redact(handoff)[-2500:]
         state = S(row["state"])
         if state in TERMINAL:
             return
@@ -754,6 +839,8 @@ class Orchestrator:
         else:
             self.store.transition(tid, S.FAILED, f"{kind}: {why}"[:500], failure_context=ctx, lease_owner=None)
         self.store.emit("task.failure", t["run_id"], tid, {"kind": kind, "detail": ctx[:500]})
+        if learned and pname:
+            observe_model(self.store, pname, model, spec["category"], False, time.time() - started)
 
     # ---------- approvals ----------
     async def _reconcile_approvals(self) -> None:

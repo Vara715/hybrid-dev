@@ -25,6 +25,17 @@ FAKE = textwrap.dedent('''
         print("opencode run [message..]\\n  --format choices: default, json\\n  --agent [string]\\n  --model [string]\\n  --session [string]\\n  --file [array]\\n  --variant [string]\\n  --auto dangerous", file=sys.stderr); sys.exit(0)
     if a == ["models"]:
         print("opencode/free-alpha\\nopencode/free-beta"); sys.exit(0)
+    if a == ["models", "--verbose"]:
+        for mid in ("opencode/free-alpha", "opencode/free-beta"):
+            print(mid)
+            print(json.dumps({
+                "id": mid,
+                "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
+                "capabilities": {"toolcall": True, "reasoning": True, "input": {"text": True, "image": True}},
+                "limit": {"context": 128000},
+                "status": "active",
+            }))
+        sys.exit(0)
     if a == ["agent", "list"]:
         print("build (primary)\\nplan (primary)\\nexplore (subagent)"); sys.exit(0)
     if a == ["auth", "list"]:
@@ -85,8 +96,8 @@ def make_fake(tmp_path: Path, *, agents: str = "build (primary)\nplan (primary)\
 
 def cfg_for(exe: str, **provider):
     return load_config(overrides={"providers": {
-        "codex": {"enabled": False}, "antigravity": {"enabled": False},
-        "opencode": {"enabled": True, "executable": exe, **provider},
+        "codex": {"enabled": False}, "antigravity": {"enabled": False}, "mock": {"enabled": False},
+        "opencode": {"enabled": True, "executable": exe, "allow_experimental": True, **provider},
     }})
 
 
@@ -111,6 +122,18 @@ async def test_missing_binary_is_not_installed(tmp_path):
     cfg = cfg_for(str(tmp_path / "missing"))
     caps = (await Registry(cfg).discover_all())["opencode"]
     assert not caps.installed and caps.execution == "unavailable"
+
+
+def test_resolve_executable_checks_npm_global_bin(tmp_path, monkeypatch):
+    bin_dir = tmp_path / ".npm-global" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / "opencode"
+    exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(opencode.shutil, "which", lambda _: None)
+    monkeypatch.setattr(opencode.Path, "home", classmethod(lambda cls: tmp_path))
+    assert opencode._resolve_executable("opencode") == str(exe)
+    assert opencode._resolve_executable(str(tmp_path / "missing" / "opencode")) is None
 
 
 async def test_execute_uses_plan_for_read_only_and_build_for_workspace_write(tmp_path, monkeypatch):

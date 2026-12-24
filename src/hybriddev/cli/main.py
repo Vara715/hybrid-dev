@@ -23,7 +23,9 @@ from hybriddev.providers.registry import Registry
 
 app = typer.Typer(help="HybridDev: quota-aware multi-agent development orchestrator", no_args_is_help=True)
 memory_app = typer.Typer(help="Project/global memory")
+models_app = typer.Typer(help="Model catalogue, enablement and qualification")
 app.add_typer(memory_app, name="memory")
+app.add_typer(models_app, name="models")
 out = Console()
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_WAITING = 0, 1, 2, 3
@@ -399,11 +401,11 @@ def runs(project: Optional[str] = typer.Option(None, "--project", help="filter b
 def tasks(run_id: str | None = typer.Option(None, "--run"), json_out: bool = typer.Option(False, "--json")) -> None:
     store = open_store()
     rows = store.q("SELECT * FROM tasks" + (" WHERE run_id=?" if run_id else "") + " ORDER BY run_id, seq", (run_id,) if run_id else ())
-    data = [{"id": r["id"], "key": r["key"], "state": r["state"], "provider": r["assigned_provider"], "attempts": r["attempts"],
+    data = [{"id": r["id"], "key": r["key"], "state": r["state"], "provider": r["assigned_provider"], "model": r["assigned_model"], "attempts": r["attempts"],
              "branch": r["branch"], "deps": [store.task(d)["key"] for d in store.deps(r["id"])]} for r in rows]
-    t = Table("id", "key", "state", "provider", "attempts", "deps")
+    t = Table("id", "key", "state", "provider", "model", "attempts", "deps")
     for d in data:
-        t.add_row(d["id"], d["key"], d["state"], d["provider"] or "-", str(d["attempts"]), ",".join(d["deps"]))
+        t.add_row(d["id"], d["key"], d["state"], d["provider"] or "-", d["model"] or "-", str(d["attempts"]), ",".join(d["deps"]))
     _emit(data, json_out, t)
 
 
@@ -411,8 +413,8 @@ def tasks(run_id: str | None = typer.Option(None, "--run"), json_out: bool = typ
 def why(task_id: str) -> None:
     """Show the recorded routing explanation and state history for a task."""
     store = open_store()
-    for r in store.q("SELECT provider, explanation FROM routing_decisions WHERE task_id=? ORDER BY id", (task_id,)):
-        out.print(f"[bold]route -> {r['provider']}[/bold]")
+    for r in store.q("SELECT provider, model, explanation FROM routing_decisions WHERE task_id=? ORDER BY id", (task_id,)):
+        out.print(f"[bold]route -> {r['provider']} ({r['model'] or 'default'})[/bold]")
         for line in json.loads(r["explanation"]):
             out.print(f"  {line}")
     for r in store.q("SELECT from_state,to_state,reason FROM transitions WHERE task_id=? ORDER BY id", (task_id,)):
@@ -429,16 +431,208 @@ def providers(json_out: bool = typer.Option(False, "--json")) -> None:
     _emit({k: v.model_dump() for k, v in caps.items()}, json_out, t)
 
 
-@app.command()
-def models(json_out: bool = typer.Option(False, "--json")) -> None:
-    """Show discovered identifiers and configured model requests."""
+def _model_caps(cfg, records: list[dict]) -> dict:
+    from hybriddev.providers.base import Capabilities
+
+    caps = {}
+    for name, pcfg in cfg.providers.items():
+        rows = [r for r in records if r["provider"] == name]
+        available = [r for r in rows if r["catalogued"] and r["available"] and r["enabled"]]
+        installed = bool(available) and pcfg.enabled
+        auth = None if not rows else (True if available else False)
+        caps[name] = Capabilities(installed=installed, authenticated=auth,
+                                  execution="automated" if installed else "unavailable",
+                                  status="implemented" if installed else "planned",
+                                  models=[r["model"] for r in rows])
+    return caps
+
+
+def _models_payload(cfg, store, provider: str | None = None) -> dict:
+    from hybriddev.model_registry.catalog import list_models
+    from hybriddev.orchestration.router import active_brain
+    from hybriddev.quota.manager import QuotaManager
+
+    records = list_models(store, provider)
+    caps = _model_caps(cfg, records)
+    return {
+        "preferred_brain": cfg.routing.preferred_lead,
+        "active_brain": active_brain(store, cfg, caps, QuotaManager(store)),
+        "models": records,
+    }
+
+
+def _print_models(payload: dict) -> None:
+    brain = payload["active_brain"]
+    out.print(f"preferred brain: {payload['preferred_brain']} | active: {brain['provider'] or 'none'} "
+              f"({brain['model'] or brain['reason']})")
+    table = Table("provider", "model", "pricing", "free", "qualified", "experimental", "enabled", "available",
+                  "tool", "reason", "context", "reliability", "cooldown")
+    for r in payload["models"]:
+        until = r["rate_limited_until"]
+        cooldown = "-" if not until or until < __import__("time").time() else f"{int(until - __import__('time').time())}s"
+        table.add_row(
+            r["provider"], r["model"], r["pricing_status"], "yes" if r["free"] else "no",
+            "yes" if r["qualified"] else "no", "yes" if r["experimental"] else "no",
+            "yes" if r["enabled"] else "no", "yes" if r["available"] else "no",
+            r["tool_calling"], r["reasoning"], str(r["context_limit"] or "unknown"),
+            "-" if r["reliability"] is None else f"{r['reliability']:.2f}", cooldown,
+        )
+    if payload["models"]:
+        out.print(table)
+    else:
+        out.print("[dim]No models in the registry yet. Run `hybrid models discover`.[/dim]")
+
+
+@models_app.callback(invoke_without_command=True)
+def models(ctx: typer.Context, provider: Optional[str] = typer.Option(None, "--provider"),
+           json_out: bool = typer.Option(False, "--json")) -> None:
+    """Show registry models with pricing, qualification, availability and observed reliability."""
+    if ctx.invoked_subcommand is not None:
+        return
     cfg = _cfg()
-    caps = asyncio.run(Registry(cfg).discover_all())
-    rows = {name: {"discovered": c.models, "configured": cfg.providers[name].preferred_model} for name, c in caps.items()}
-    table = Table("provider", "discovered models", "requested model")
-    for name, row in rows.items():
-        table.add_row(name, ", ".join(row["discovered"]) or "unknown", row["configured"] or "provider default")
-    _emit(rows, json_out, table)
+    payload = _models_payload(cfg, open_store(), provider)
+    if json_out:
+        _emit(payload, True)
+    else:
+        _print_models(payload)
+
+
+@models_app.command("discover")
+def models_discover(provider: Optional[str] = typer.Option(None, "--provider"),
+                    json_out: bool = typer.Option(False, "--json")) -> None:
+    """Discover provider catalogues and merge metadata into the persistent model registry."""
+    from hybriddev.model_registry.catalog import sync_discovery
+
+    cfg = _cfg()
+    if provider is not None and provider not in cfg.providers:
+        out.print(f"[red]unknown provider: {provider}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    reg_cfg = cfg
+    if provider is not None:
+        reg_cfg = cfg.model_copy(deep=True)
+        for name, pcfg in reg_cfg.providers.items():
+            pcfg.enabled = name == provider
+        reg_cfg.providers[provider].enabled = True
+    store = open_store()
+    caps = asyncio.run(Registry(reg_cfg).discover_all())
+    changed = sync_discovery(store, cfg, caps)
+    payload = _models_payload(cfg, store, provider)
+    payload["changed"] = changed
+    payload["providers"] = {name: cap.model_dump() for name, cap in caps.items()}
+    if json_out:
+        _emit(payload, True)
+    else:
+        out.print(f"discovered {changed} model record(s)")
+        _print_models(payload)
+
+
+@models_app.command("enable")
+def models_enable(provider: str, model: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Enable a discovered model for routing."""
+    _set_model_enabled(provider, model, True, json_out)
+
+
+@models_app.command("disable")
+def models_disable(provider: str, model: str, json_out: bool = typer.Option(False, "--json")) -> None:
+    """Disable a model without deleting its qualification or performance history."""
+    _set_model_enabled(provider, model, False, json_out)
+
+
+def _set_model_enabled(provider: str, model: str, enabled: bool, json_out: bool) -> None:
+    from hybriddev.model_registry.catalog import set_model_enabled
+
+    cfg = _cfg()
+    if provider not in cfg.providers:
+        out.print(f"[red]unknown provider: {provider}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    try:
+        record = set_model_enabled(open_store(), provider, model, enabled)
+    except KeyError as exc:
+        out.print(f"[red]{exc}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    _emit(record, json_out)
+    if not json_out:
+        out.print(f"{provider}/{model}: {'enabled' if enabled else 'disabled'}")
+
+
+@models_app.command("reset")
+def models_reset(provider: str, model: Optional[str] = typer.Argument(None),
+                 stats: bool = typer.Option(False, "--stats", help="also clear learned performance history"),
+                 json_out: bool = typer.Option(False, "--json")) -> None:
+    """Clear temporary model cooldown (and optionally learned statistics)."""
+    from hybriddev.model_registry.catalog import reset_model_state
+
+    cfg = _cfg()
+    if provider not in cfg.providers:
+        out.print(f"[red]unknown provider: {provider}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    try:
+        updated = reset_model_state(open_store(), provider, model, stats=stats)
+    except KeyError as exc:
+        out.print(f"[red]{exc}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    payload = {"provider": provider, "model": model, "stats": stats, "updated": updated}
+    _emit(payload, json_out)
+    if not json_out:
+        out.print(f"cleared {updated} model record(s)")
+
+
+@models_app.command("qualify")
+def models_qualify(provider: str, model: str, suite: str = typer.Option("standard", "--suite"),
+                   json_out: bool = typer.Option(False, "--json")) -> None:
+    """Run the isolated qualification suite for a discovered model (explicit operator action)."""
+    _qualify(provider, model, suite, json_out)
+
+
+@app.command("qualify")
+def qualify_command(provider: str, model: str, suite: str = typer.Option("standard", "--suite"),
+                    json_out: bool = typer.Option(False, "--json")) -> None:
+    """Alias for `hybrid models qualify`."""
+    _qualify(provider, model, suite, json_out)
+
+
+def _qualify(provider: str, model: str, suite: str, json_out: bool) -> None:
+    from hybriddev.model_registry.catalog import get_model, sync_discovery
+    from hybriddev.model_registry.qualification import run_qualification
+
+    cfg = _cfg()
+    if provider not in cfg.providers:
+        out.print(f"[red]unknown provider: {provider}[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    store = open_store()
+    record = get_model(store, provider, model)
+    if record is None:
+        # Refresh only discovery metadata for this provider if it is already recorded nowhere.
+        reg_cfg = cfg.model_copy(deep=True)
+        for name, pcfg in reg_cfg.providers.items():
+            pcfg.enabled = name == provider
+        reg_cfg.providers[provider].enabled = True
+        caps = asyncio.run(Registry(reg_cfg).discover_all())
+        if provider in caps:
+            sync_discovery(store, cfg, {provider: caps[provider]})
+        record = get_model(store, provider, model)
+    if record is None:
+        out.print(f"[red]unknown model {provider}/{model}; run `hybrid models discover`[/red]")
+        raise typer.Exit(EXIT_USAGE)
+    pcfg = cfg.providers[provider]
+    if (pcfg.requires_free_model or pcfg.tier == "free") and not cfg.budget.additional_paid_usage:
+        if not (record["free"] and record["pricing_status"] == "verified_free"):
+            out.print("[red]zero-paid policy: qualification requires a verified free model[/red]")
+            raise typer.Exit(EXIT_USAGE)
+    result = asyncio.run(run_qualification(store, cfg, provider, model, suite=suite))
+    if json_out:
+        _emit(result, True)
+    else:
+        status = "PASSED" if result["passed"] else "FAILED"
+        out.print(f"{provider}/{model}: {status} ({result['score']:.0%}, required {result['min_pass_rate']:.0%})")
+        table = Table("scenario", "passed", "state", "attempts", "duration")
+        for s in result["scenarios"]:
+            table.add_row(s["name"], "yes" if s["passed"] else "no", s["state"], str(s["attempts"]), f"{s['duration']}s")
+        out.print(table)
+        if result["failure"]:
+            out.print(f"[red]{result['failure']}[/red]")
+    if not result["passed"]:
+        raise typer.Exit(EXIT_FAIL)
 
 
 @app.command()

@@ -10,19 +10,41 @@ from pathlib import Path
 
 from hybriddev.config.settings import Config
 
+_KEYWORD_SECRET = re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b\s*([:=])\s*(['\"]?)([^\s'\"]{6,})")
+_TS_PRIMITIVES = {
+    "string", "number", "boolean", "bigint", "symbol", "object",
+    "unknown", "never", "null", "undefined", "void",
+}
+_TYPE_DELIMITERS = (",", ")", ";", "|", "&", "=", "<", ">", "}")
+
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
     re.compile(r"\b(sk|pk|ghp|gho|ghs|xox[baprs])[-_][A-Za-z0-9_-]{16,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*['\"]?[^\s'\"]{6,}"),
+    _KEYWORD_SECRET,
 ]
 SENSITIVE_FILE_GLOBS = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12", "*.pfx",
                         "credentials*", "*.kdbx", ".netrc", "auth.json", ".npmrc", ".pypirc"]
 
 
+def _replace_keyword_secret(match: re.Match[str]) -> str:
+    sep, quote, raw = match.group(2), match.group(3), match.group(4)
+    if sep == ":" and not quote:
+        stripped = raw.rstrip("),:;|&=<>}")
+        suffix = raw[len(stripped):]
+        trailing = suffix or match.string[match.end():match.end() + 4].lstrip()[:1]
+        base = stripped.removesuffix("[]")
+        # Ignore pure unquoted TypeScript/Python type annotations like `token: string)` or `const token: WorldObject =`.
+        if trailing[:1] in _TYPE_DELIMITERS and (
+            base in _TS_PRIMITIVES or (len(base) >= 2 and base[0].isupper() and base.isalpha())
+        ):
+            return match.group(0)
+    return "[REDACTED]"
+
+
 def redact(text: str) -> str:
     for pat in SECRET_PATTERNS:
-        text = pat.sub("[REDACTED]", text)
+        text = pat.sub(_replace_keyword_secret if pat is _KEYWORD_SECRET else "[REDACTED]", text)
     return text
 
 

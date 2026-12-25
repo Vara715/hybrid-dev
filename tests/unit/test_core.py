@@ -87,6 +87,11 @@ def test_path_traversal_and_symlink(tmp_path):
 def test_redaction_and_sensitive_files():
     assert "sk-abcdefghijklmnopqrstuv" not in redact("key sk-abcdefghijklmnopqrstuv end")
     assert "hunter22" not in redact("password = hunter22")
+    assert "MySecretValue" not in redact("secret: MySecretValue")
+    assert "Abc123xyz" not in redact("api_key: Abc123xyz,")
+    assert "string" not in redact('token: "string")')
+    assert redact("function parseRangeToken(token: string): void") == "function parseRangeToken(token: string): void"
+    assert redact("const token: WorldObject = {}") == "const token: WorldObject = {}"
     assert is_sensitive_file("a/.env") and is_sensitive_file("id_rsa") and not is_sensitive_file("main.py")
 
 

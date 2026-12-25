@@ -145,6 +145,7 @@ async def test_instructions_warn_against_reading_dotfiles_in_headless_mode(store
     assert len(seen) == 1
     assert ".git" in seen[0] and ".npmrc" in seen[0] and ".env" in seen[0]
     assert "non-interactive" in seen[0]
+    assert "BypassSandbox: true" in seen[0] and "pnpm install" in seen[0]
 
 
 def test_planner_prompt_requires_install_in_fresh_worktrees():

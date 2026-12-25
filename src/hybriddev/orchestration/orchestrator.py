@@ -421,6 +421,8 @@ class Orchestrator:
                 f"{', '.join(spec['write_scope'])}"
                 f"\n\nHeadless tool safety: DO NOT call file-read tools on dotfiles or sensitive metadata such as "
                 f".git, .npmrc, or .env (they trigger permission denials in non-interactive mode); "
+                f"DO NOT request unsandboxed execution (BypassSandbox: true) or run package installation (e.g. pnpm install) "
+                f"in headless mode (the verifier runs install and checks after you finish); "
                 f"stay strictly inside the workspace directory."
             )
             handoff = self.store.meta_get(f"handoff/{tid}")

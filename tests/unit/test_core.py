@@ -92,6 +92,8 @@ def test_redaction_and_sensitive_files():
     assert "string" not in redact('token: "string")')
     assert redact("function parseRangeToken(token: string): void") == "function parseRangeToken(token: string): void"
     assert redact("const token: WorldObject = {}") == "const token: WorldObject = {}"
+    assert redact("  readonly password: string\n") == "  readonly password: string\n"
+    assert redact("  readonly password: string") == "  readonly password: string"
     assert is_sensitive_file("a/.env") and is_sensitive_file("id_rsa") and not is_sensitive_file("main.py")
 
 

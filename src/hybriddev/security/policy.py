@@ -34,10 +34,11 @@ def _replace_keyword_secret(match: re.Match[str]) -> str:
         suffix = raw[len(stripped):]
         trailing = suffix or match.string[match.end():match.end() + 4].lstrip()[:1]
         base = stripped.removesuffix("[]")
-        # Ignore pure unquoted TypeScript/Python type annotations like `token: string)` or `const token: WorldObject =`.
-        if trailing[:1] in _TYPE_DELIMITERS and (
-            base in _TS_PRIMITIVES or (len(base) >= 2 and base[0].isupper() and base.isalpha())
-        ):
+        # Ignore pure unquoted TypeScript/Python type annotations like `token: string)`,
+        # `readonly password: string` at end-of-line, or `const token: WorldObject =`.
+        if base in _TS_PRIMITIVES and (not trailing or trailing[:1] in _TYPE_DELIMITERS):
+            return match.group(0)
+        if trailing[:1] in _TYPE_DELIMITERS and len(base) >= 2 and base[0].isupper() and base.isalpha():
             return match.group(0)
     return "[REDACTED]"
 
